@@ -1,0 +1,13 @@
+packages:
+  - apps/*
+  - packages/*
+
+# Only install versions that have been published for at least 24 hours
+# (guards against pulled or compromised releases). Value in minutes.
+minimumReleaseAge: 1440
+
+# Install scripts of dependencies do not run unless listed here as true. These two ship prebuilt
+# binaries and work without their scripts.
+allowBuilds:
+  "@parcel/watcher": false
+  "@swc/core": false
