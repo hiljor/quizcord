@@ -1,27 +1,31 @@
 # quizcord - Implementation Tasks
 
 > **Status:** Design
-> **Last Updated:** 2026-12-19
+> **Last Updated:** 2026-12-19 (design review)
 > **Reference:** [Specification](SPECS.md), [ADRs](ADR.md)
 
 Each epic gets a design + plan in `plans/` when work on it starts, and a GitHub issue once the repo is public.
 
+Foundations that are expensive to retrofit (review 2026-12-19) come first: epics 0–2 and 4a exist
+before any feature that depends on them.
+
 | # | Epic | Depends on | Outcome |
 |---|------|------------|---------|
-| 0 | Foundation | – | pnpm + Turborepo skeleton, lint/typecheck/Vitest, i18n setup, CI on PRs, Supabase CLI local stack |
-| 1 | Hosting & deploy | 0 | Supabase staging + prod, Vercel project, Discord apps (test + prod) with privileged intents, deploy-on-main pipeline (ADR-011) |
-| 2 | Auth & guilds | 1 | Discord sign-in, profiles, "Add to Discord", guild settings, quizmaster check + cache, RLS helpers with pgTAP tests |
-| 3 | Quiz builder | 2 | Quizzes, rounds (submission mode, posting rights, first bonus), questions (text, multi-part, multiple choice; image/audio upload, video links), answers, duplicate quiz |
+| 0 | Foundation | – | pnpm + Turborepo skeleton, lint/typecheck/Vitest, `next-intl`, CI on PRs (no `pull_request_target`), Supabase CLI local stack, `Snowflake` type + zod schemas in `packages/core` (ADR-021) |
+| 1 | Hosting & deploy | 0 | Supabase staging + prod, Vercel project, Cloudflare R2 bucket (+ CORS, billing check), Discord apps (test + prod) with privileged intents, deploy-on-main pipeline with paused-project check (ADR-010/011); check Realtime free-tier limits |
+| 2 | Auth, guilds & data rules | 1 | Discord sign-in, trusted id trigger (ADR-021), profiles, "Add to Discord", guild settings, QM check + cache with TTL/grace (ADR-022), RPC + transition-table pattern (ADR-024), FK/`ON DELETE` + anonymisation rules (ADR-025), private Realtime topics + policies (ADR-027), R2 presign routes + access checks (ADR-028), pgTAP harness with per-actor tests |
+| 3 | Quiz builder | 2 | Quizzes (owner + transfer), rounds (submission mode, posting rights, first bonus), questions (text, multi-part, multiple choice; image/audio to R2, video links), answers, per-quiz media cap, duplicate quiz |
 | 4 | Signup | 2 | Signup form (text, long text, single/multi choice), membership check, teammate picker + free text, capacity + waitlist |
-| 5 | Teams & roles | 4 | Teams from signups, Discord role create/rename/recolour/assign, team voice channels, cleanup |
-| 6 | Discord quiz setup | 3, 5 | Category, hidden round channels, custom channels, permission overwrites, `live`/`prepost` posting, release = visibility |
-| 7 | Running a round | 6 | Release all / next question, web answer sheet (per question, free text, pasted images), versioned saves, close |
+| 4a | Discord sync module | 2 | `discord_objects`, reconciling reruns, nonce for messages, resumable browser-driven steps, sync status + Retry UI, rate-limit client (ADR-023) |
+| 5 | Teams & roles | 4, 4a | Participant role, teams from signups, team roles create/rename/recolour/assign, team voice channels, cleanup |
+| 6 | Discord quiz setup | 3, 5 | Category, hidden round channels, custom channels, permission matrix + 50-channel check (ADR-026), `live`/`prepost` posting, release = one overwrite; manual smoke script against a test guild |
+| 7 | Running a round | 6 | Release all / next question, answer sheet with autosaved draft + Submit (per question, free text, pasted images), save/submit/close RPCs with round lock + race test, close |
 | 8 | Discord-submitted rounds | 7 | Live view of round channel posts grouped by team, filtered by allowed kinds |
-| 9 | Marking & scoring | 7 | Marking view, score ledger with QM-only comments, first bonus, score settings, per-round and final publish |
+| 9 | Marking & scoring | 7 | Marking grid (cells upserted, parts), `score_comments`, first bonus (regenerated on re-close), `can_see_scores()` + score settings, per-round and final publish (freeze person points) |
 | 9b | Extra awards | 9 | Award categories, team/person/guest entities with type-to-search (username, nickname), points, publish per score settings, scoreboard columns |
 | 10 | Slideshow | 3, 9, 9b | Slides, keyboard navigation, reveal answer with missing-submission warning, live reveal on the web, award reveal animation + fanfare, final scoreboard, follow-presenter |
-| 11 | Export & retention | 9 | Browser-built zip incl. Discord posts, daily Vercel Cron: 30-day purge + DM notices on days 2/10/20/29, storage usage |
-| 12 | Polish | 10, 11 | Slash commands, data deletion for participants, README with screenshots |
+| 11 | Export & retention | 9 | Browser-built zip incl. Discord posts, daily Vercel Cron: auto-finish after 7 days, 30-day purge (sheets, R2 answer objects, signup answers), DM notices on days 2/10/20/29 with catch-up, storage usage |
+| 12 | Polish | 10, 11 | Slash commands, account deletion UI (rules already in place from epic 2), README with screenshots |
 
 ## Phase 0 checklist
 - [ ] Create GitHub repo `hiljor/quizcord`

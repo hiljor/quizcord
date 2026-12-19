@@ -16,9 +16,9 @@ Key architectural decisions for quizcord. Each ADR has:
 | ADR-005 | Next.js on Vercel; Route Handlers as the Server Layer | Accepted | 2026-12-17 |
 | ADR-006 | Multi-Guild Tenancy: Every Quiz Belongs to One Guild | Accepted | 2026-12-17 |
 | ADR-007 | App-Managed Team Roles in Discord | Accepted | 2026-12-17 |
-| ADR-008 | One Shared Answer Sheet per Team and Round; Last Save Wins | Accepted | 2026-12-17 |
-| ADR-009 | Scoring as an Append-Only Ledger of Typed Score Entries | Accepted | 2026-12-17 |
-| ADR-010 | Two Supabase Projects: Staging and Production | Accepted | 2026-12-17 |
+| ADR-008 | One Shared Answer Sheet per Team and Round; Autosaved Draft, Last Submit Wins | Accepted | 2026-12-17 |
+| ADR-009 | Scoring as a Ledger of Typed Score Entries | Accepted | 2026-12-17 |
+| ADR-010 | Two Supabase Projects: Staging Tracks main, and Production | Accepted | 2026-12-17 |
 | ADR-011 | CI/CD with GitHub Actions; Migrate Before Deploy | Accepted | 2026-12-17 |
 | ADR-012 | Test Strategy: Unit, Database (RLS), End-to-End | Accepted | 2026-12-17 |
 | ADR-013 | No Automatic Round Deadlines; Daily Vercel Cron for Retention | Accepted | 2026-12-19 |
@@ -26,9 +26,17 @@ Key architectural decisions for quizcord. Each ADR has:
 | ADR-015 | Discord Channels Created Up Front, Hidden Until Release | Accepted | 2026-12-19 |
 | ADR-016 | 30-Day Answer Retention, DM Warnings, Browser-Built Zip Export | Accepted | 2026-12-19 |
 | ADR-017 | English UI Through i18n; AGPL-3.0 Licence | Accepted | 2026-12-19 |
-| ADR-018 | Extra Awards in the Same Ledger; Person Points Follow the Person | Accepted | 2026-12-19 |
+| ADR-018 | Extra Awards in the Same Ledger; Person Points Follow the Person Until Final Publish | Accepted | 2026-12-19 |
 | ADR-019 | Bot-Managed Organisation Channels: Team Voice and Custom Channels | Accepted | 2026-12-19 |
-| ADR-020 | One Quizmaster per Quiz in v1 | Accepted | 2026-12-19 |
+| ADR-020 | One Quizmaster per Quiz in v1, with Ownership Transfer | Accepted | 2026-12-19 |
+| ADR-021 | Trusted Discord Identity and Identifier Conventions | Accepted | 2026-12-19 |
+| ADR-022 | Membership Cache Is a Security Check with a TTL and a Grace Window | Accepted | 2026-12-19 |
+| ADR-023 | Discord Sync: Database First, Reconciling Reruns, Resumable Steps | Accepted | 2026-12-19 |
+| ADR-024 | State Changes and Answer Writes Only Through RPCs | Accepted | 2026-12-19 |
+| ADR-025 | Deleting People: Anonymise, Explicit ON DELETE, Purge Personal Answers | Accepted | 2026-12-19 |
+| ADR-026 | One Participant Role per Quiz; Fixed Permission Matrix; 50-Channel Limit | Accepted | 2026-12-19 |
+| ADR-027 | Realtime over Private Broadcast Channels, Ids Only | Accepted | 2026-12-19 |
+| ADR-028 | Media on Cloudflare R2 with Presigned URLs | Accepted | 2026-12-19 |
 
 ---
 ## ADR-001: TypeScript Monorepo with pnpm Workspaces and Turborepo
@@ -62,15 +70,15 @@ supabase/           migrations, seed, RLS tests (Supabase CLI layout)
 ### Context
 We need Postgres, auth, file storage and live updates on a free tier.
 ### Decision
-Use Supabase: Postgres, Auth (Discord provider), Storage (images) and Realtime (round release,
-teammate saves, present mode). Every table has RLS enabled. Policies use helper SQL functions
+Use Supabase: Postgres, Auth (Discord provider) and Realtime (round release, teammate saves,
+present mode). Media files are on Cloudflare R2 instead of Supabase Storage (ADR-028). Every table has RLS enabled. Policies use helper SQL functions
 (`is_quizmaster(guild_id)`, `is_team_member(team_id)`). The browser talks to Supabase directly with
 the user's JWT for reads and simple writes. Anything that needs Discord or the service role runs in
 server route handlers.
 ### Rationale
 - Pros: one free service covers four needs; RLS means a bug in UI code cannot leak another team's
   answers, because the database refuses; schema lives as SQL migrations in git.
-- Cons: RLS policies are code that needs its own tests (ADR-012); vendor features (Realtime, Storage
+- Cons: RLS policies are code that needs its own tests (ADR-012); vendor features (Realtime
   policies) are Supabase-specific.
 - Alternatives: Firebase (NoSQL; scoring and joins are awkward); Neon + Auth.js + S3-like storage
   (more parts to wire and host); PocketBase (needs an always-on server).
@@ -90,7 +98,7 @@ server route handlers.
 Every user (quizmaster or participant) is already on Discord, and the app needs their Discord id to
 assign roles.
 ### Decision
-Supabase Auth with the Discord provider only, scopes `identify guilds`.
+Supabase Auth with the Discord provider only. Supabase always requests `identify email`; the app adds `guilds`.
 ### Rationale
 - Pros: no passwords or e-mail delivery to run; the Discord id comes with the login; one click for users.
 - Cons: users without Discord cannot use the app (acceptable: the product is for Discord servers).
@@ -98,7 +106,9 @@ Supabase Auth with the Discord provider only, scopes `identify guilds`.
 ### Consequences
 - Permissions are checked with the bot token, not the user's OAuth token: Supabase does not refresh
   provider tokens (see SPECS §4).
-- No `email` scope: the app stores no e-mail addresses. Notifications go out as bot DMs (ADR-016).
+- Supabase stores the user's e-mail in `auth.users` (its Discord provider hardcodes the `email` scope).
+  The app never reads, shows, exports or sends to it. Notifications go out as bot DMs (ADR-016).
+- The Discord id used for authorization comes from `auth.identities`, never from user metadata (ADR-021).
 
 ---
 ## ADR-004: Discord Bot over REST Only, No Gateway Connection
@@ -168,48 +178,60 @@ source of truth and overwrites on the next edit.
 - Alternatives: the QM manages roles in Discord and maps them in the app (more manual steps).
 
 ---
-## ADR-008: One Shared Answer Sheet per Team and Round; Last Save Wins
+## ADR-008: One Shared Answer Sheet per Team and Round; Autosaved Draft, Last Submit Wins
 - Status: Accepted
-- Date: 2026-12-17
+- Date: 2026-12-17 (revised 2026-12-19)
 ### Context
 Any team member may submit. Teams may edit until the round closes. Only the latest submission time
-counts (for the first bonus).
+counts for the first bonus. Teammates see each other's work live, which invites autosave.
 ### Decision
-One `answer_sheets` row per (round, team), replaced on each save. `submitted_at` is set by the
-database (`now()`) on every save. Clients send the `version` they edited. A mismatch returns a conflict
-and lets the user choose to overwrite or reload. No history is kept.
+One `answer_sheets` row per (round, team) with two parts:
+- `draft`: autosaved, synced to teammates, versioned (`draft_version`). Never touches `submitted_at`.
+- `submitted`: a copy of the draft made by **Submit**, with `submitted_at = now()` (database time).
+  Submitting again replaces it. No history is kept.
+
+Save, Submit and Close are RPCs that lock the round row, so a save can never land after the
+first-bonus ranking.
 ### Rationale
-- Pros: simple model that matches the rules; server time prevents clients from faking being first.
-- Cons: no audit trail of earlier answers (explicitly not wanted).
-- Alternatives: append-only submissions (history nobody asked for); a captain-only submit (rejected).
+- Pros: typing never costs the first bonus; server time prevents clients from faking being first;
+  the lock makes "closed" mean closed.
+- Cons: two copies of the answers per sheet (small); the UI must make "draft vs submitted" obvious.
+- Alternatives: every save submits (autosave would move the timestamp); append-only submissions
+  (history nobody asked for); captain-only submit (rejected).
 
 ---
-## ADR-009: Scoring as an Append-Only Ledger of Typed Score Entries
+## ADR-009: Scoring as a Ledger of Typed Score Entries
 - Status: Accepted
-- Date: 2026-12-17
+- Date: 2026-12-17 (revised 2026-12-19)
 ### Context
-Points can be any number, also negative or above the max. Correct-answer points, funny points and
-first-bonus points must be told apart.
+Points can be any number, also negative or above the max. Correct-answer points, funny points,
+first-bonus points and extra awards must be told apart. Marking is a grid of cells the owner edits.
 ### Decision
-Scores are rows in `score_entries` with `kind ∈ {correct, funny, first, adjustment, extra}` and `numeric` points.
-Totals are sums. First-bonus rows are generated when a round closes and can be edited like any other row.
+Scores are rows in `score_entries` with `kind ∈ {correct, funny, first, adjustment, extra}` and
+`numeric` points. Rows are edited in place, with natural keys so that a cell is one row:
+`correct`/`funny` unique per (question, team, part, kind); `first` unique per (round, team);
+`adjustment` and `extra` are free rows. Owner-only comments are in a separate `score_comments` table.
+Totals are sums.
 ### Rationale
-- Pros: any rule the QM makes up fits; the scoreboard split is a simple `GROUP BY kind`; easy to unit-test.
-- Cons: no constraint can stop a typo of 100 instead of 1 (the UI highlights values above the question's max).
+- Pros: any rule the owner makes up fits; the scoreboard split is a `GROUP BY kind`; a double click or
+  retry can never count twice; comments cannot leak through a view or a column grant mistake.
+- Cons: no constraint can stop a typo of 100 instead of 1 (the UI highlights values above the max).
 
 ---
-## ADR-010: Two Supabase Projects: Staging and Production
+## ADR-010: Two Supabase Projects: Staging Tracks main, and Production
 - Status: Accepted
-- Date: 2026-12-17
+- Date: 2026-12-17 (revised 2026-12-19)
 ### Context
 Supabase's free tier allows two projects. Supabase branching is a paid feature.
 ### Decision
-`quizcord-staging` backs Vercel preview deployments and a test Discord server. `quizcord-prod` backs
-production. Local development uses the Supabase CLI stack (Docker).
+`quizcord-staging` holds exactly what is on `main`: it is migrated on every merge, before prod. Pull
+requests never touch it; they run against the local CLI stack in CI. Staging backs Vercel preview
+deployments and a test Discord server. `quizcord-prod` backs production.
 ### Rationale
-- Pros: migrations reach a real hosted database before prod; preview deploys never touch prod data.
-- Cons: two sets of secrets; staging also pauses when idle.
-- Alternatives: prod only plus local (cheaper to run, but the first hosted run of a migration is in prod).
+- Pros: migrations reach a hosted database before prod; staging never holds migrations from
+  abandoned or parallel PRs, so its history stays the same as prod's.
+- Cons: a PR's migration first runs on a hosted database after merge; two sets of secrets; staging
+  also pauses when idle (CI checks for that and fails clearly).
 
 ---
 ## ADR-011: CI/CD with GitHub Actions; Migrate Before Deploy
@@ -219,8 +241,8 @@ production. Local development uses the Supabase CLI stack (Docker).
 Every push to `main` should update production automatically.
 ### Decision
 - **Pull request:** install → lint → typecheck → unit tests → start a local Supabase stack →
-  apply migrations → RLS tests → Playwright e2e → apply migrations to staging → Vercel preview deploy.
-- **Push to `main`:** the same checks, then `supabase db push` to prod, then the production deploy
+  apply migrations → database tests → Playwright e2e → Vercel preview deploy (against staging).
+- **Push to `main`:** the same checks, then `supabase db push` to staging, then to prod, then the production deploy
   (Vercel CLI from the workflow, Vercel's Git auto-deploy turned off), then registering slash commands.
 - Migrations follow **expand → migrate → contract**: a migration must work with the code that is
   still running (add a column first, ship code using it, drop the old column in a later release).
@@ -232,7 +254,9 @@ Every push to `main` should update production automatically.
 ### Consequences
 - Secrets in GitHub Actions: `SUPABASE_ACCESS_TOKEN`, DB passwords, `VERCEL_TOKEN`,
   Discord bot token per environment. Use GitHub Environments (`staging`, `production`) so prod secrets
-  are only available to jobs on `main`.
+  are only available to jobs on `main`. Never use `pull_request_target` with secrets: the repo is
+  public, and that trigger runs fork code with the base repo's secrets.
+- A bad migration is fixed forward with a new migration; there are no down-migrations.
 
 ---
 ## ADR-012: Test Strategy: Unit, Database (RLS), End-to-End
@@ -241,9 +265,14 @@ Every push to `main` should update production automatically.
 ### Decision
 - **Unit (Vitest):** `packages/core` (scoring, first-bonus ranking, validation) and `packages/discord`
   (against recorded HTTP responses, incl. 429 handling).
-- **Database (pgTAP via `supabase test db`):** every RLS policy, tested as each actor (QM, member of
-  team A, member of team B, signed-out user). For example: team B cannot read team A's sheet, and teams
-  never read `question_answers`.
+- **Database (pgTAP via `supabase test db`):** every RLS policy, tested as each actor (owner, other QM,
+  member of team A, member of team B, signed-out user). Also: every view as team B (`security_invoker`),
+  the `realtime.messages` policies, each row of the score visibility table, a user who rewrites their
+  own metadata and gains nothing, and one concurrency test (a save racing a close).
+- **Media access:** route-handler tests for presigned URL checks (unreleased question media, other
+  teams' answer images).
+- **Discord smoke script:** setup + permission matrix against a real test guild, run by hand before
+  releases that touch Discord, because recorded responses cannot test Discord's permission rules.
 - **End-to-end (Playwright):** sign-in is stubbed with a test session (real Discord OAuth cannot run
   in CI); Discord REST is mocked at the HTTP layer. Flows: signup → team → release → submit → mark → scoreboard.
 ### Rationale
@@ -306,12 +335,14 @@ channel (`prepost`), so that release is only a visibility change.
 - Status: Accepted
 - Date: 2026-12-19
 ### Context
-The free tier has 1 GB of storage. Quizmasters want to keep their quiz data.
+Free storage is limited, and answers are personal data that should not be kept forever.
+Quizmasters want to keep their quiz data.
 ### Decision
 - Answer sheets and answer images are deleted 30 days after the quiz finishes, exported or not.
   Quizzes, questions and scores are kept.
-- Hosts get bot DMs on days 2, 10, 20 and 29 until the quiz is exported.
-- The export zip is built in the browser by streaming files from signed URLs and a Discord-proxy route.
+- The quiz owner gets bot DMs on days 2, 10, 20 and 29 until the quiz is exported.
+- The export zip is built in the browser by streaming files from presigned R2 URLs (ADR-028) and a
+  Discord-proxy route.
 ### Rationale
 - Pros: storage use stays predictable; no e-mail provider, domain or stored e-mail addresses; the export
   runs on the user's machine, not within serverless memory and time limits.
@@ -333,23 +364,24 @@ The free tier has 1 GB of storage. Quizmasters want to keep their quiz data.
 - AGPL keeps hosted forks open. It deters some commercial reuse, which is acceptable for this project.
 
 ---
-## ADR-018: Extra Awards in the Same Ledger; Person Points Follow the Person
+## ADR-018: Extra Awards in the Same Ledger; Person Points Follow the Person Until Final Publish
 - Status: Accepted
-- Date: 2026-12-19
+- Date: 2026-12-19 (revised 2026-12-19)
 ### Context
 Quizzes have awards outside the rounds ("Best dressed", "Funniest team"). Winners can be teams or
 single people, mixed, across teams. Their points count toward team totals.
 ### Decision
 `extra_awards` holds the categories. Each winner is a `score_entries` row of kind `extra` with
 `extra_award_id` and exactly one of `team_id`, `user_id` (person) or `guest_name` (typed name, no
-team). Person points are counted for the person's **current** team when totals are computed.
+team). Until the final publish, person points count for the person's **current** team. At final
+publish, `frozen_team_id` records that team and published results never change again.
 ### Rationale
-- Pros: one ledger, one way to total and publish scores; the scoreboard groups by award without
-  special cases; points given to a person follow that person, as the owner expects.
-- Cons: moving a person changes two team totals; the owner corrects with `adjustment` entries if
-  that is not wanted. Guest names never count for a team.
-- Alternatives: store the team at award time (totals stable, but points stay behind when someone
-  moves); a separate award-winners table (two sources of points to keep in sync).
+- Pros: one ledger; points follow the person during the quiz, as the owner expects; final results
+  are stable against later team edits and account deletion.
+- Cons: moving a person before final publish changes two team totals; the owner corrects with
+  `adjustment` entries if that is not wanted. Guest names never count for a team.
+- Alternatives: store the team at award time (points stay behind when someone moves); always follow
+  the person (published results could change after the quiz).
 
 ---
 ## ADR-019: Bot-Managed Organisation Channels: Team Voice and Custom Channels
@@ -367,19 +399,164 @@ organisation only and have no links to rounds, the slideshow or scoring.
 - Cons: more permission overwrites to get right; covered by the same Discord client tests as roles.
 
 ---
-## ADR-020: One Quizmaster per Quiz in v1
+## ADR-020: One Quizmaster per Quiz in v1, with Ownership Transfer
+- Status: Accepted
+- Date: 2026-12-19 (revised 2026-12-19)
+### Context
+Several quizmasters editing questions, marking and awards at the same time would need conflict
+handling everywhere. But a quiz must not be stuck if its only quizmaster disappears.
+### Decision
+Only the quiz owner (`quizzes.owner_id`, while still a QM of the guild) can edit and run a quiz.
+`owner_id` is separate from `created_by`. The guild owner or a *Manage Server* member can transfer
+ownership to another QM. Multiple QMs per quiz is a possible future addition (SPECS §15).
+### Rationale
+- Pros: no edit races between quizmasters; simple policies (`is_quiz_owner`); one DM recipient;
+  an orphaned quiz can always be recovered.
+- Cons: no help with marking on a big night.
+### Consequences
+- Co-hosts later need optimistic version checks on the tables they edit. Those columns are added
+  when co-hosts are built, not now.
+
+---
+## ADR-021: Trusted Discord Identity and Identifier Conventions
 - Status: Accepted
 - Date: 2026-12-19
 ### Context
-Several quizmasters editing questions, marking and awards at the same time would need conflict
-handling everywhere.
+Every permission check ends in "which Discord user is this?". Supabase lets users edit their own
+`user_metadata`, which also appears in the JWT. Discord ids are 64-bit numbers, larger than a
+JavaScript `number` can hold exactly.
 ### Decision
-Only the quiz owner (its creator, while still a QM of the guild) can edit and run a quiz. Other QMs
-create their own quizzes. Multiple QMs per quiz is a possible future addition (SPECS §14).
+- The Discord id comes only from `auth.identities.provider_id`, copied into `profiles.discord_user_id`
+  by a `SECURITY DEFINER` trigger. Users cannot update that column. Policies never read `user_metadata`.
+- App tables reference people by `profiles.id` (uuid). Discord ids are `text` in SQL and a branded
+  `Snowflake` string type in TypeScript, validated by zod, never parsed to a number.
 ### Rationale
-- Pros: no edit races between quizmasters; simpler RLS (`is_quiz_owner`); retention DMs have one recipient.
-- Cons: no help with marking on a big night; if the owner loses QM rights, nobody can run the quiz
-  until ownership transfer exists.
+- Pros: closes an impersonation hole (setting someone else's id in your own metadata); one key type
+  per purpose; no silent id corruption.
+- Cons: a join through `profiles` where a Discord id is needed.
 ### Consequences
-- Keep the door open: tables that a co-host would edit get a `version` column when they are built,
-  so optimistic checks can be added later without migrating data.
+- A pgTAP test rewrites a user's metadata to another user's Discord id and checks nothing changes.
+
+---
+## ADR-022: Membership Cache Is a Security Check with a TTL and a Grace Window
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+RLS cannot call Discord, so policies read cached QM and membership results. Without a defined
+expiry, lost rights would last forever; with a strict one, a Discord outage would lock the owner out
+during a live quiz.
+### Decision
+Only server code writes `guild_members`. Policies accept rows younger than 10 minutes. If a refresh
+fails (Discord down or 429), the last answer stays valid for 6 hours, but only for the owner of a
+`running` quiz. A successful refresh that removes rights ends access at once.
+### Rationale
+- Pros: lost rights end within minutes; a live quiz survives a Discord hiccup.
+- Cons: every page load may cost a Discord call (cached for 10 minutes per user and guild).
+
+---
+## ADR-023: Discord Sync: Database First, Reconciling Reruns, Resumable Steps
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+Every Discord action is a write to a second system with no shared transaction. Timeouts, rate
+limits, manual changes in Discord and a kicked bot all leave the two out of step.
+### Decision
+- One sync module in `packages/discord`, built before any feature that writes to Discord.
+- The database change happens first; Discord follows. Created Discord objects are rows in
+  `discord_objects` (unique per kind and local id), with the id saved right after each call.
+- Reruns reconcile: fetch by stored id, recreate on 404, create when no id. Messages use `nonce` +
+  `enforce_nonce` against duplicate posts.
+- Bulk work (setup, release, posting) is a list of short steps driven by the browser, with progress
+  and Retry. Failures are visible as "Discord not in sync", never silent.
+### Rationale
+- Pros: one pattern for every epic; retries are safe; each request stays far below function limits.
+- Cons: more rows and states than "just call Discord"; Discord and web can differ until Retry.
+- Alternatives: transactional outbox with a worker (needs an always-on process, ADR-004).
+
+---
+## ADR-024: State Changes and Answer Writes Only Through RPCs
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+If the browser could update `status` columns directly under RLS, any transition would be possible
+(e.g. an open round back to draft). Saves racing a close would break the first bonus.
+### Decision
+`authenticated` has no UPDATE right on status and lifecycle columns, or on answer sheets. Changes go
+through `SECURITY DEFINER` RPCs that check an allowed-transition table (defined and unit-tested in
+`packages/core`, mirrored in SQL) and take row locks where order matters (round close vs save).
+### Rationale
+- Pros: impossible transitions are impossible; one place to emit Realtime events and Discord steps.
+- Cons: more SQL functions to write and test than plain table updates.
+
+---
+## ADR-025: Deleting People: Anonymise, Explicit ON DELETE, Purge Personal Answers
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+`ON DELETE` rules are fixed when each table is created, long before the deletion feature is built.
+Deleting a participant must not change published scores.
+### Decision
+- Account deletion anonymises the profile ("Deleted user") instead of cascading; their signup answers
+  are deleted. Every FK gets an explicit `ON DELETE` rule in the migration that creates it.
+- An owner transfers their quizzes before deleting their account; otherwise the guild owner can.
+- Signup answers are purged with the answer sheets, 30 days after the quiz finishes.
+- A guild that removes the bot is marked when a Discord call says so; its web data stays.
+### Rationale
+- Pros: published results never change; the deletion feature is a small task later, not a migration.
+- Cons: anonymised rows remain (they hold no personal data).
+
+---
+## ADR-026: One Participant Role per Quiz; Fixed Permission Matrix; 50-Channel Limit
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+Opening a round per team role means one Discord call per team, which can fail halfway. A Discord
+category holds at most 50 channels. Hidden channels must still be visible to the bot.
+### Decision
+- Each quiz has one participant role (name and colour set by the owner), given to confirmed
+  participants. Round and custom channels are opened for that role; team roles are for team voice
+  channels and colours.
+- Every quiz channel denies `@everyone` *View* and explicitly allows the bot's own role and the owner.
+  The full matrix is in SPECS §7.4.
+- One category per quiz. Setup refuses when round + team voice + custom channels exceed 50, with a
+  message naming the three counts.
+### Rationale
+- Pros: release is one call; the bot can always see its own channels; the limit is explained up front.
+- Cons: one more role per quiz in the server; very large quizzes must use fewer channels.
+
+---
+## ADR-027: Realtime over Private Broadcast Channels, Ids Only
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+A public Broadcast channel can be sent to by anyone with the public key who knows the topic, so a
+team could push a fake slide. Postgres Changes re-checks RLS per subscriber and does not filter deletes.
+### Decision
+Private Broadcast channels only, authorized by policies on `realtime.messages`. Topics per quiz, per
+team and for the presenter (SPECS §10). Only the server and the owner send. Payloads carry ids and
+versions; clients refetch through RLS.
+### Rationale
+- Pros: nobody can fake events; a message can never leak data; one channel model to test.
+- Cons: a refetch after each event (cheap at this scale).
+
+---
+## ADR-028: Media on Cloudflare R2 with Presigned URLs
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+Supabase Free includes little download traffic. One quiz night with many participants loading the
+question media can use a month's allowance. Cloudflare R2 charges nothing for downloads and has a
+10 GB free tier.
+### Decision
+All uploaded media goes to one private R2 bucket (supersedes the Storage part of ADR-002). Keys are
+prefixed by quiz (`quiz/{id}/question/…`, `quiz/{id}/answer/…`). Route handlers check access with the
+same SQL helpers as RLS and hand out short-lived presigned GET/PUT URLs. Objects are immutable and
+cached long. `media_objects` tracks size per quiz; a quiz holds at most 100 MB of question media.
+### Rationale
+- Pros: download traffic costs nothing; 10 GB instead of 1 GB; the quiz prefix makes duplicate, export
+  and purge simple.
+- Cons: one more account and set of secrets; access rules live in route handlers instead of Storage
+  policies, so they need their own tests (ADR-012); R2 needs a CORS rule for browser uploads.
+### Follow-ups
+- Check whether enabling R2 requires a payment method on the Cloudflare account, and set a
+  billing alert if so.
