@@ -41,6 +41,7 @@ Key architectural decisions for quizcord. Each ADR has:
 | ADR-030 | Web Security Baseline: CSP, Safe Links, Allow-Listed Embeds, No Mentions | Accepted | 2026-12-19 |
 | ADR-031 | Database Privilege Baseline and Quiz-Scoped Foreign Keys | Accepted | 2026-12-19 |
 | ADR-032 | Scores Locked After Final Publish; Explicit Unpublish | Accepted | 2026-12-19 |
+| ADR-033 | Operator Allow-List of Discord Servers in v1 | Accepted | 2026-12-19 |
 
 ---
 ## ADR-001: TypeScript Monorepo with pnpm Workspaces and Turborepo
@@ -290,8 +291,10 @@ Every push to `main` should update production automatically.
 Nothing in the stack runs all the time (ADR-004). Automatic round deadlines would need a scheduler
 with minute precision; retention needs a daily job.
 ### Decision
-Rounds are closed by the QM only. Retention (DM notices, purge) runs once a day through Vercel Cron
-(the Hobby plan allows daily jobs). It calls a route handler that checks `CRON_SECRET`.
+Rounds are closed by the QM only. Background work runs once a day through Vercel Cron (the Hobby
+plan allows daily jobs): retention purge and notices, quiz deletions, auto-finish, orphan and bot
+checks, the Discord job queue and cleanup, in that order and in small batches (SPECS §11.5). It calls a
+route handler that checks `CRON_SECRET` in constant time.
 ### Rationale
 - Pros: all logic stays in TypeScript; no scheduler inside the database; one fewer moving part
   during a live quiz.
@@ -449,8 +452,13 @@ JavaScript `number` can hold exactly.
 ### Consequences
 - A pgTAP test rewrites a user's metadata to another user's Discord id and checks nothing changes.
 - Supabase links a new login to an existing user with the same verified e-mail. A trigger on
-  `auth.identities` refuses a second `discord` identity on an existing user, so a recycled or shared
-  e-mail address can never sign one person in as another. Tested.
+  `auth.identities` refuses a second `discord` identity on an existing user and any non-Discord
+  identity, and e-mail, phone and anonymous sign-in are turned off, so a recycled or shared e-mail
+  address, or a pre-registered password account, can never sign one person in as another. A CI job
+  checks the hosted Auth settings through the Management API. Tested.
+- The `@supabase/ssr` session cookie is readable by scripts (library default, needed by the browser
+  client), so the CSP is the main defence against session theft. The server strips Discord provider
+  tokens from the session before storing it.
 
 ---
 ## ADR-022: Membership Cache Is a Security Check with a TTL and a Grace Window
@@ -489,7 +497,14 @@ limits, manual changes in Discord and a kicked bot all leave the two out of step
   survives removing and re-adding the bot. Messages use `nonce` +
   `enforce_nonce` against duplicate posts.
 - Bulk work (setup, release, posting) is a list of short steps driven by the browser, with progress
-  and Retry. Failures are visible as "Discord not in sync", never silent.
+  and Retry. Work no browser drives goes into a `discord_jobs` queue, worked by the daily job and any
+  open owner page. Channel jobs reconcile overwrites against the desired state (bot, current owner,
+  matrix) instead of applying one-off fixes.
+- Steps and jobs are claimed with a lease, so two tabs never run the same one. Created roles and
+  channels carry a fixed marker, and a step adopts an existing match before creating, so a crash
+  between Discord's answer and saving the id does not create duplicates.
+- A global and per-guild budget for failed Discord requests keeps one broken or hostile server from
+  getting the bot blocked everywhere. Failures are visible as "Discord not in sync", never silent.
 ### Rationale
 - Pros: one pattern for every epic; retries are safe; each request stays far below function limits.
 - Cons: more rows and states than "just call Discord"; Discord and web can differ until Retry.
@@ -599,8 +614,9 @@ would let people without those rights in Discord do so, and a holder of that rol
 `@everyone` to the list and make the whole server quizmasters.
 ### Decision
 A quizmaster is the guild owner or a member whose guild-level permissions include *Administrator*,
-*Manage Server*, or both *Manage Channels* and *Manage Roles*. There is no configurable QM role and
-no `guild_settings` table.
+*Manage Server*, or both *Manage Channels* and *Manage Roles*, and is not in a Discord timeout.
+There is no configurable QM role and no `guild_settings` table. In v1 the guild must also be approved
+by an operator (ADR-033).
 ### Rationale
 - Pros: the app never gives anyone more Discord power than they already have; nothing to configure;
   removes a privilege-escalation path.
@@ -661,3 +677,23 @@ answer reveal is allowed with a logged warning; never after the final publish.
 ### Rationale
 - Pros: final results are stable unless the owner deliberately unpublishes; every change is traceable.
 - Cons: one extra step for late corrections.
+
+---
+## ADR-033: Operator Allow-List of Discord Servers in v1
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+Anyone can create a Discord server, add the bot and become its quizmaster. The free tiers (R2,
+database, Discord's failure budget) are shared by every server, so one abuser could use them up.
+### Decision
+quizcord works only in servers an operator has approved. Operators are Discord users in `operators`;
+the first is bootstrapped from the `OPERATOR_DISCORD_IDS` environment variable, and operators add or
+remove others on `/operator`. That page lists servers waiting for approval and allows approving,
+blocking and pre-approving by id. Unapproved or blocked servers see "Waiting for approval", have no
+quizmasters, and the bot does nothing there. A global switch stops uploads past 80 % of R2's free tier.
+### Rationale
+- Pros: abuse needs the operator's approval first; per-server caps are not needed; easy to open up
+  later by auto-approving.
+- Cons: new communities wait for a manual approval; the operator page is one more screen to secure
+  (operator check in RLS and route handlers, tested).
+- Alternatives: open with per-server caps (more limits to build and tune); open without caps.
