@@ -173,7 +173,7 @@ owner or a member with Discord rights to manage the server, or its channels and 
 Teams should have Discord roles ("Team A", "Team B") whose name and colour the quizmaster can change.
 ### Decision
 The app owns the team roles: it creates, renames, recolours, assigns and deletes them over REST. It
-stores `discord_role_id` per team. Changes made by hand in Discord are not synced back. The app is the
+stores the role id in `discord_objects` (ADR-023). Changes made by hand in Discord are not synced back. The app is the
 source of truth and overwrites on the next edit.
 ### Rationale
 - Pros: everything happens in one place (the app); role cleanup after the quiz is one action.
@@ -422,7 +422,9 @@ ownership to another QM. Multiple QMs per quiz is a possible future addition (SP
 - The owner can never be a participant of their own quiz.
 - Every transfer moves the owner's Discord overwrites, is written to the append-only `quiz_audit`,
   and DMs the previous owner.
-- An orphaned quiz (owner no longer QM) shows admins a banner and DMs the guild owner.
+- An orphaned quiz (owner no longer QM) shows admins a banner, DMs the guild owner once and removes
+  the former owner's Discord overwrites.
+- Taking over a running quiz from an active owner needs a second confirm naming that owner.
 ### Consequences
 - Co-hosts later need optimistic version checks on the tables they edit. Those columns are added
   when co-hosts are built, not now.
@@ -446,6 +448,9 @@ JavaScript `number` can hold exactly.
 - Cons: a join through `profiles` where a Discord id is needed.
 ### Consequences
 - A pgTAP test rewrites a user's metadata to another user's Discord id and checks nothing changes.
+- Supabase links a new login to an existing user with the same verified e-mail. A trigger on
+  `auth.identities` refuses a second `discord` identity on an existing user, so a recycled or shared
+  e-mail address can never sign one person in as another. Tested.
 
 ---
 ## ADR-022: Membership Cache Is a Security Check with a TTL and a Grace Window
@@ -456,9 +461,12 @@ RLS cannot call Discord, so policies read cached QM and membership results. With
 expiry, lost rights would last forever; with a strict one, a Discord outage would lock the owner out
 during a live quiz.
 ### Decision
-Only server code writes `guild_members`. Policies accept rows younger than 10 minutes. If a refresh
-fails (Discord down or 429), the last answer stays valid for 6 hours, but only for the owner of a
-`running` quiz. A successful refresh that removes rights ends access at once.
+Only server code writes `guild_members`. Policies accept rows younger than 10 minutes; open owner
+views refresh every 5 minutes. If a refresh fails because Discord answered 5xx or 429,
+`refresh_failed_at` is recorded and the last answer stays valid for 6 hours, but only for the owner
+of a `running` quiz and only when that failure is newer than the last success. A refusal by the app's
+own rate limiter never counts, and owners of running quizzes are exempt from the per-guild limit.
+A successful refresh that removes rights ends access at once.
 ### Rationale
 - Pros: lost rights end within minutes; a live quiz survives a Discord hiccup.
 - Cons: every page load may cost a Discord call (cached for 10 minutes per user and guild).
@@ -474,7 +482,11 @@ limits, manual changes in Discord and a kicked bot all leave the two out of step
 - One sync module in `packages/discord`, built before any feature that writes to Discord.
 - The database change happens first; Discord follows. Created Discord objects are rows in
   `discord_objects` (unique per kind and local id), with the id saved right after each call.
-- Reruns reconcile: fetch by stored id, recreate on 404, create when no id. Messages use `nonce` +
+- Reruns reconcile: fetch by stored id, recreate on 404, create when no id. Only sync code writes
+  `discord_objects`, and every channel call first checks that the channel is in the quiz's guild,
+  because channel URLs carry no guild and the bot is in many.
+- Each quiz channel has a member overwrite for the bot's user id as well as its role, so access
+  survives removing and re-adding the bot. Messages use `nonce` +
   `enforce_nonce` against duplicate posts.
 - Bulk work (setup, release, posting) is a list of short steps driven by the browser, with progress
   and Retry. Failures are visible as "Discord not in sync", never silent.
@@ -509,7 +521,10 @@ Deleting a participant must not change published scores.
 - Account deletion deletes the Supabase auth user (e-mail, identities) and anonymises the profile
   ("Deleted user") instead of cascading; `profiles` has no FK to `auth.users`. Signup answers are deleted. Every FK gets an explicit `ON DELETE` rule in the migration that creates it.
 - An owner transfers their quizzes before deleting their account; otherwise the guild owner can.
-- Signup answers are purged with the answer sheets, 30 days after the quiz finishes.
+- Signup answers (incl. preferred teammates) are purged with the answer sheets, 30 days after the
+  quiz finishes.
+- The owner can delete a quiz entirely (rows incl. audit, R2 objects, Discord objects). Quizzes of
+  guilds that removed the bot are deleted after 90 days. Audit details hold ids, never names.
 - A guild that removes the bot is marked when a Discord call says so; its web data stays.
 ### Rationale
 - Pros: published results never change; the deletion feature is a small task later, not a migration.
@@ -563,7 +578,8 @@ prefixed by quiz (`quiz/{id}/question/…`, `quiz/{id}/answer/…`). Route handl
 same SQL helpers as RLS and hand out short-lived presigned GET/PUT URLs. Objects are immutable and
 cached long. `media_objects` tracks size per quiz; a quiz holds at most 100 MB of question media.
 Uploads are verified after the PUT (real size and file signature) before they count as `ok`;
-unverified objects are deleted. Download URLs are on R2's endpoint, never the app's domain.
+unverified objects are deleted. Access to an object is checked against its own `media_objects` row,
+never against what refers to it. Download URLs are on R2's endpoint, never the app's domain.
 ### Rationale
 - Pros: download traffic costs nothing; 10 GB instead of 1 GB; the quiz prefix makes duplicate, export
   and purge simple.
@@ -638,8 +654,9 @@ the API roles. Many child tables copy `quiz_id`, which RLS trusts.
 other.
 ### Decision
 After `final_published_at` is set, every score write is refused: marking, awards, first bonus, and
-team changes that affect totals. "Unpublish to correct" clears `final_published_at` and
-`frozen_team_id`, is logged in `quiz_audit`, and the owner publishes again. Reopening a round after an
+team changes that affect totals. "Unpublish to correct" clears `final_published_at` (keeping
+`frozen_team_id`), is logged in `quiz_audit`, and the owner publishes again; republishing refreshes
+`frozen_team_id` only for people still in a team. A finished quiz can still be marked and published. Reopening a round after an
 answer reveal is allowed with a logged warning; never after the final publish.
 ### Rationale
 - Pros: final results are stable unless the owner deliberately unpublishes; every change is traceable.

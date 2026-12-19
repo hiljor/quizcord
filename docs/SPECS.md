@@ -57,7 +57,15 @@ Any Discord server can add the bot. Every quiz belongs to exactly one server (gu
   update right on `profiles.discord_user_id`.
 - A `profiles` row mirrors the Discord identity (username, display name, avatar) and is updated on each login.
   Only the trigger writes `profiles`; `authenticated` cannot insert rows. Manual identity linking is
-  turned off in Supabase Auth, so nobody can attach a second Discord account to a profile.
+  turned off in Supabase Auth.
+- **One Discord account per user, ever** (ADR-021): Supabase links a new login to an existing user
+  automatically when both have the same verified e-mail (checked in Supabase's source). If an e-mail
+  address moves from one Discord account to another, the second person would sign in as the first.
+  A trigger on `auth.identities` therefore refuses a second `discord` identity with a different
+  `provider_id` on an existing user; that login fails with a clear message. A test inserts such an
+  identity and expects the refusal.
+- Every policy helper also requires `profiles.deleted_at is null`, so a deleted account stops working
+  at once, not when its access token expires.
 - Supabase rejects Discord accounts without an e-mail address (phone-only accounts). The login page
   shows a clear message for that case.
 - Redirect URLs are an exact allow-list: the prod URL, and on staging only the project's own preview
@@ -78,6 +86,7 @@ The database is the security boundary. Every table has Postgres Row Level Securi
 | Guild owner / *Manage Server* member | Transfer the ownership of any quiz in the guild to another QM (§4.2). |
 | Confirmed participant | Read released questions and revealed answers (also without a team); read final results after the final publish. |
 | Team member | Also: read/write their team's draft and submit while the round is open; read scores as the quiz's score settings allow (§8). Never: score comments, private notes, unrevealed answers, other teams' sheets. |
+| Anyone signed in | Their own profile. Other profiles only of people in the same quiz (participants and owner). Signups: only their own; the owner reads all of their quiz. `guild_members`: no direct access (helper functions only). |
 | Server code | Uses the service role (bypasses RLS) **only** in route handlers and the daily job, after its own checks. |
 
 ### 4.1 Quizmaster check and the membership cache
@@ -91,15 +100,21 @@ expires and Supabase does not refresh it).
 The result is cached in `guild_members` (ADR-022):
 - Only server code writes the cache. Policies read it through `is_quizmaster(guild_id)` and
   `is_quiz_owner(quiz_id)`.
-- A cache row is valid for **10 minutes**. Server code refreshes it on page loads and before writes;
-  policies deny when it is older.
-- If the refresh fails because Discord is down or rate limited, the last answer stays valid for a
-  **6-hour grace window**, but only for the owner of a quiz that is `running`. A Discord outage then
-  cannot lock the owner out mid-quiz. A refresh that *succeeds* and says "no longer QM" ends access
-  at once.
+- A cache row is valid for **10 minutes**. Server code refreshes it on page loads and before writes.
+  While an owner view (editor, marking, slideshow) is open, a server heartbeat refreshes the owner's
+  row every 5 minutes, because those views write to Supabase directly. Policies deny older rows.
+- The row stores `is_guild_owner`, `can_manage_server` (Administrator or Manage Server) and
+  `is_quizmaster` separately, because ownership transfer needs the narrower check. The guild owner is
+  recognised with `GET /guilds/{g}` (`owner_id`).
+- **Grace window:** if a refresh fails because *Discord* answered 5xx or 429, `refresh_failed_at` is
+  recorded and the last answer stays valid for **6 hours**, but only for the owner of a quiz that is
+  `running`. The grace applies only when `refresh_failed_at > checked_at`; "nobody refreshed" or a
+  refusal by the app's own rate limiter never counts. A refresh that *succeeds* and says "no longer
+  QM" ends access at once.
 - Team membership in the guild is re-checked at signup and when a person is added to a team.
 - Negative answers ("not a member", "not a QM") are cached too, and checks are rate limited per user
-  and guild (§9.2), so nobody can make the bot spam Discord.
+  and guild (§9.2), so nobody can make the bot spam Discord. Owners of running quizzes are exempt from
+  the per-guild limit, so other members cannot use it up to lock the owner out.
 - Rows not refreshed for 30 days are deleted (they hold nicknames and avatars of people who may
   never have signed in).
 
@@ -110,27 +125,31 @@ each other's edits. Other QMs create their own quizzes. Co-quizmasters are a pos
 `quizzes.owner_id` is separate from `created_by`. The guild owner or a *Manage Server* member can
 transfer ownership to any QM of the guild with a "Transfer owner" action (an RPC). That covers an
 owner who leaves the server, loses QM rights or deletes their account.
-- The owner can never be a participant of their own quiz: they cannot sign up, and a transfer to a
-  participant requires removing their signup first.
-- A transfer queues Discord steps that move the owner's member overwrites to the new owner (§7.4),
-  writes `quiz_audit`, and DMs the previous owner (who, when, to whom).
+- The owner can never be a participant of their own quiz (no signup, no team membership).
+- **Transfer screen:** shows only the quiz title, current owner, status and the QMs who can take over,
+  never quiz content. Transferring while the quiz is `running` and its owner is still a QM needs a
+  second confirm that names the active owner.
+- **Transfer:** the RPC writes `quiz_audit` and DMs the previous owner (who, when, to whom). The
+  browser of whoever made the transfer then runs the Discord steps right away: first remove the old
+  owner's member overwrites, then add the new owner's (§7.4).
+- **Transfer to a participant:** only possible as "transfer to myself" by a Manage Server member who
+  plays. The RPC takes `confirm_spoiler`; without it, it refuses. With it, it writes the audit entry
+  itself and removes that person's signup and team membership.
 - **Orphaned quiz:** when a refresh says the owner of a quiz is no longer a QM, the former owner sees
-  why, the quiz page shows server admins an "orphaned quiz, transfer it" banner, and the guild owner
-  gets a DM.
-- `quiz_audit` is append-only: RPCs insert, nobody can update or delete. It records transfers,
+  why, the quiz page shows server admins an "orphaned quiz, transfer it" banner, the guild owner gets
+  one DM per orphan event, and removing the former owner's member overwrites is queued.
+- `quiz_audit` is append-only: RPCs insert, nobody can update. It records transfers,
   spoiler-warning confirmations, team moves during open rounds, reopen-after-reveal and unpublish.
+  `details` holds ids only, never names. Its rows are deleted only with the quiz (§11.4).
 
-**Spoiler warning:** if the person doing an action that would show them quiz content they should not
-see as a player is also a **participant** of that quiz (signed up or in a team), the app shows a
-warning first: "You are a participant in this quiz. Continuing shows you questions and answers that
-other players can't see yet." They must confirm; it never blocks. This applies to transferring
-ownership (to themselves or to someone else, since the transfer screen shows the quiz) and to
-opening the owner's views of a quiz they joined as a player. The confirmation is logged in
-`quiz_audit`, so the owner can see it.
+**Spoiler warning:** before a participant transfers a quiz to themselves, the app warns: "You are a
+participant in this quiz. Continuing removes you from it and shows you questions and answers that
+other players can't see yet." They must confirm; it never blocks. The confirmation is logged in
+`quiz_audit` by the transfer RPC itself.
 
-Discord note: members with the *Administrator* permission see every channel, including hidden round
-channels with pre-posted questions. The app cannot prevent that; the setup screen tells the owner
-that `prepost` is visible to server admins.
+Discord note: the setup screen tells the owner that members with *Administrator* see every channel
+(including hidden round channels with pre-posted questions), and that members with *Manage Roles*
+above the quiz roles can give themselves any team role. The app cannot prevent either.
 
 ---
 ## 5. Data model (Postgres, Supabase)
@@ -147,7 +166,8 @@ that `prepost` is visible to server admins.
 
 ```
 guilds            (id snowflake, name, icon, bot_installed_at, bot_removed_at)
-guild_members     (guild_id, discord_user_id, is_quizmaster, nick, guild_avatar, checked_at) -- cache, §4.1
+guild_members     (guild_id, discord_user_id, is_guild_owner, can_manage_server, is_quizmaster,
+                   nick, guild_avatar, checked_at, refresh_failed_at)       -- cache, §4.1
 profiles          (id = auth.users.id, discord_user_id unique, username, global_name, avatar_url,
                    deleted_at)
 
@@ -166,7 +186,8 @@ signup_forms      (quiz_id, opens_at, closes_at, capacity int null, fields jsonb
 signups           (id, quiz_id, user_id → profiles, answers jsonb, preferred_teammate_ids snowflake[],
                    preferred_teammates_text, status 'confirmed'|'waitlisted', created_at)
 teams             (id, quiz_id, name, color int)
-team_members      (quiz_id, team_id, user_id → profiles)                    -- unique (quiz_id, user_id)
+team_members      (quiz_id, team_id, user_id → profiles)                    -- unique (quiz_id, user_id);
+                                                                             -- FK (quiz_id, user_id) → signups, must be confirmed
 
 quiz_channels     (id, quiz_id, position, name, type 'text'|'voice',
                    visibility 'participants'|'everyone' default 'participants',
@@ -196,7 +217,7 @@ score_comments    (score_entry_id, comment)                                 -- o
 media_objects     (id, quiz_id, scope 'question'|'solution'|'answer', r2_key, content_type, bytes,
                    status 'pending'|'ok', uploaded_by → profiles null, created_at)
 
-discord_objects   (id, quiz_id, kind, local_id, discord_id snowflake null,  -- unique (kind, local_id)
+discord_objects   (id, quiz_id, kind, local_id, discord_id snowflake null,  -- unique (kind, local_id); server-only writes
                    status 'pending'|'ok'|'error', last_error, updated_at)
 retention_notices (quiz_id, day int, sent_at)                               -- 2, 10, 20, 29
 quiz_audit        (id, quiz_id, actor_id → profiles null, action, details jsonb, created_at) -- append-only
@@ -282,10 +303,13 @@ draft ──► signup_open ──► signup_closed ──► running ──► 
 ```
 
 - `starts_at` is required before signup opens.
-- `→ finished`: by the owner, or automatically by the daily job **7 days after `starts_at`**, from any
-  status after `signup_open` (the owner gets a DM). Finishing closes open rounds without regenerating
-  first bonuses and freezes person points (as at final publish) without publishing. That starts the
-  30-day retention (§11.2).
+- `starts_at` cannot change once the quiz is `running`.
+- `→ finished`: by the owner, or automatically by the daily job **7 days after `starts_at`**, from
+  `signup_open` or any later status (the owner gets a DM). Finishing closes open rounds and generates
+  first bonuses for rounds that have none. It freezes nothing; only the final publish does. That starts
+  the 30-day retention (§11.2).
+- **After finish** the owner can still mark, and do or redo the final publish, until the purge removes
+  the answers.
 
 Round:
 
@@ -305,8 +329,9 @@ draft ──release──► open ──close──► closed
   confirm that shows the change. Marking can go on in any state after release; there is no separate
   "marked" state.
 - **After the final publish** every score write is refused (marking, awards, first bonus, team changes
-  that affect totals). **Unpublish to correct** clears `final_published_at` and `frozen_team_id`, is
-  logged, and the owner publishes again (ADR-032).
+  that affect totals). **Unpublish to correct** clears `final_published_at` but keeps `frozen_team_id`,
+  is logged, and the owner publishes again. Republishing refreshes `frozen_team_id` only for people who
+  are still team members, so nobody's points disappear (ADR-032).
 - **Reveal** and **score publish** do not depend on each other or on the round state, except as noted
   in §7.7 and §8.
 - Transitions run only through RPCs that check an allowed-transition table in `packages/core`, which
@@ -330,9 +355,11 @@ draft ──release──► open ──close──► closed
 4. When the capacity is reached, new signups get status `waitlisted`. The owner can promote waitlisted
    people at any time before the quiz is finished. If a confirmed participant withdraws, nobody is
    promoted automatically; the owner decides. Lowering the capacity never demotes anyone.
-5. A participant can edit or withdraw their signup until signup closes. Withdrawing also removes them
+5. The signup RPC locks the signup form row, so two parallel signups cannot both pass the capacity
+   limit. Preferred-teammate ids are kept only if they came from search results in that guild (at most 10).
+6. A participant can edit or withdraw their signup until signup closes. Withdrawing also removes them
    from their team and takes away their roles.
-6. Confirmed participants get the quiz's **participant role**; withdrawing or being waitlisted removes it.
+7. Confirmed participants get the quiz's **participant role**; withdrawing or being waitlisted removes it.
 
 ### 7.3 Teams and Discord roles
 1. The owner creates teams, using the signups list and teammate preferences.
@@ -340,10 +367,11 @@ draft ──release──► open ──close──► closed
    team in the quiz category. Quiz setting `team_voice_visibility`:
    - `team_only` (default): only the team's role and the owner can see and join the channel;
    - `everyone_sees`: the participant role can see it, only the team's role and the owner can join.
-3. Adding or removing members adds or removes their team role.
+3. Adding or removing members adds or removes their team role. Only confirmed participants can be
+   in a team; waitlisting or withdrawing removes the team membership in the same RPC.
    - **Moving a person during an open `web` round:** the sheet stays with the team; the person loses
-     access to the old team's sheet at once and the server removes them from the old team's live
-     channel. Because they have seen the old team's answers, the owner gets a warning ("X has seen
+     access to the old team's sheet at once (live messages carry ids only, so a still-open old
+     subscription shows nothing new). Because they have seen the old team's answers, the owner gets a warning ("X has seen
      Team A's answers for Round 3") and must confirm; the move is logged in `quiz_audit`.
    - Creating a team checks the 50-channel limit (§7.4) and the guild's role and channel totals
      (Discord allows 250 roles and 500 channels per server).
@@ -415,8 +443,9 @@ Release is one permission change on one role (the participant role), not one per
    - Submit is refused when every answer field and image is empty, so a blank sheet cannot win the
      first bonus.
    - At most 10 answer images per sheet (§11.3).
-3. **`discord` rounds** (e.g. an art round): teams post in the round channel (the channel must allow
-   posting). Nothing is uploaded to the app. The owner's submissions view reads the channel live through
+3. **`discord` rounds** (e.g. an art round): teams post in the round channel (a `discord` round always
+   allows posting while it is open). The view shows the channel as it is now; posts edited or deleted
+   later are shown as they are. Nothing is uploaded to the app. The owner's submissions view reads the channel live through
    the bot (`GET /channels/{c}/messages`) and groups posts by team (the author's team). A post counts
    only if it has an attachment of an allowed kind or a link (`discord_allowed_kinds`). Text-only
    messages ("omg that's so good") are left out. Discord content is shown but never stored.
@@ -450,6 +479,7 @@ Outside the slideshow, the owner's quiz page has:
   No signups, teams, Discord objects or scores are copied. Media is copied server-side in R2 as
   resumable steps and counts toward the new quiz's media cap.
 - **Download as zip:** all quiz data (§11.1).
+- **Delete quiz** (§11.4).
 - **Discord sync status:** every `discord_objects` row in `error`, with a **Retry** button (ADR-023).
 
 ### 7.9 Extra awards
@@ -555,9 +585,18 @@ verification below 100 servers.
   Vercel's function time limit and survives a closed tab (the owner presses Retry).
 - **Only known targets:** the app calls Discord only for guilds in `guilds` without `bot_removed_at`,
   and only with user ids from the session (membership checks) or from the quiz's own members.
+- **Channel calls are guild-checked:** `/channels/...` URLs contain no guild, and the bot is in many
+  guilds. Before any channel or message call (edit, delete, read messages), the client fetches the
+  channel and checks that its `guild_id` is the quiz's guild. `discord_objects` is written only by
+  sync code; the owner can read it, never write it. A pgTAP test covers the write rule.
+- **Bot access survives a re-add:** every quiz channel also has a member overwrite for the bot's user
+  id, which stays the same when the bot is removed and added back (its managed role gets a new id). A
+  403 *Missing Access* on a stored channel is its own error state, repaired by re-applying overwrites.
 - **Abuse limits:** Discord bans clients that send too many invalid requests (401/403/429) in a short
   time. The app rate limits Discord-triggering actions per user and per guild in Postgres
   (`rate_limits`), debounces teammate search, and caches negative answers.
+- **Teammate search** requires a fresh positive membership row for the caller in that guild and an
+  open signup form there, and returns at most 10 results.
 - **Errors:** the client reads Discord's JSON error `code`. *Unknown Member* (a person not in the
   guild) is not the same as *Unknown Guild* or *Missing Access* (the bot is gone).
 - **Rate limits:** one client per process honours `X-RateLimit-*` buckets and `retry_after` on 429.
@@ -584,6 +623,10 @@ verification below 100 servers.
   Broadcast message can never leak data the reader may not see.
 - Capacity: the Supabase Free tier caps concurrent Realtime connections and messages per second
   (check the current numbers in epic 1). Each browser tab uses one connection with all its topics.
+- **Fallback:** if Realtime refuses a connection (cap reached) or drops, the page polls the quiz state
+  every 5 seconds until Realtime is back. The quiz works without Realtime, only slower.
+- Draft saves are limited to one per second per user (in the save RPC), and draft broadcasts are
+  coalesced.
 
 ---
 ## 11. Export, retention and media
@@ -605,13 +648,20 @@ verification below 100 servers.
 
 ### 11.2 Retention
 - 30 days after `finished_at`, the purge deletes **answer sheets, answer images (R2 objects under the
-  quiz's answer prefix) and signup answers**. `solution` media is kept. The quiz, questions, question media, teams, extra awards
+  quiz's answer prefix) and signup answers, including preferred teammates**. `solution` media is kept. The quiz, questions, question media, teams, extra awards
   and score entries stay, so the quiz can be duplicated and the scores remain. It happens on day 30
   whether or not the quiz was exported.
 - Before that, the bot DMs the quiz owner on days 2, 10, 20 and 29 unless the quiz has been exported.
   The daily job sends the highest notice that is due and not yet sent, so a missed day catches up. If
   a DM fails, the owner's quiz page shows a banner instead.
 - The purge deletes rows first, then R2 objects, and can be rerun safely.
+
+### 11.4 Deleting a quiz
+- The owner can delete a quiz from its main page, after typing its title. It deletes everything of
+  the quiz: rows (including `quiz_audit`), R2 objects under its prefix and, as sync steps, its Discord
+  roles, channels and category.
+- Quizzes of a guild that removed the bot (`bot_removed_at`) are deleted by the daily job after **90
+  days**. The privacy notice says so.
 
 ### 11.3 Media storage: Cloudflare R2 (ADR-028)
 - All uploaded media (question images and audio, answer images) is stored in one **private R2
@@ -626,10 +676,16 @@ verification below 100 servers.
   helpers as RLS (e.g. "is this question released, and is the caller a participant?"), then returns a
   short-lived **presigned URL** (GET for viewing, PUT with a fixed content type and size for upload).
   Objects are immutable (new upload = new key), so they get long cache headers.
-- **Upload verification** (ADR-028): presigning signs `Content-Type` and `Content-Length` and creates a
-  `pending` `media_objects` row. After the PUT, a "complete" call reads the object's real size and first
-  bytes (WebP/PNG/JPEG/MP3/OGG signatures). A match marks it `ok`; anything else deletes it. The daily
-  job deletes `pending` rows older than an hour and their objects. Browser-side WebP conversion is a
+- **Access is decided by the object itself:** a presign request names a `media_objects` id, and access
+  is checked against that row's own quiz, scope, round and team, never against whatever row refers to
+  it. Save and question RPCs refuse media ids that are not `ok` objects of the same quiz with the right
+  scope (and round and team for answer images).
+- **Upload verification** (ADR-028): presigning signs `Content-Type` and `Content-Length`, expires after
+  5 minutes, writes to a `pending/` prefix and creates a `pending` `media_objects` row. After the PUT, a
+  "complete" call reads the object's real size and first bytes (WebP/PNG/JPEG/MP3/OGG signatures). A
+  match moves it to its final key and marks it `ok`; anything else deletes it. An R2 lifecycle rule
+  deletes everything under `pending/` after one day, and the daily job deletes old `pending` rows.
+  Pending objects count toward every cap and rate limit. Browser-side WebP conversion is a
   convenience, not a check.
 - Presigned GET URLs point at R2's own endpoint, never a subdomain of the app, with
   `response-content-type` and `response-content-disposition` overrides, so an uploaded file can never
