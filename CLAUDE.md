@@ -16,8 +16,9 @@ Slack drafts, no work org repos. Use the `hiljor` identity (the repo's local git
 noreply address) and push only to `github.com/hiljor/*`.
 
 GitHub access: the global `gh` active account stays the work account. In this repo, run gh as
-`GH_TOKEN=$(gh auth token --user hiljor) gh ...`. `git push` already uses hiljor through the
-repo-local credential helper (HTTPS remote). Never run `gh auth switch`.
+`GH_TOKEN=$(gh auth token --user hiljor) gh ...`. Never run `gh auth switch`. Git uses SSH with
+hiljor's own key via the repo-local `core.sshCommand` (`IdentitiesOnly` keeps the work key out),
+and commits and tags are SSH-signed with the same key.
 
 ## Project conventions
 
