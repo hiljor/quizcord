@@ -37,6 +37,10 @@ Key architectural decisions for quizcord. Each ADR has:
 | ADR-026 | One Participant Role per Quiz; Fixed Permission Matrix; 50-Channel Limit | Accepted | 2026-12-19 |
 | ADR-027 | Realtime over Private Broadcast Channels, Ids Only | Accepted | 2026-12-19 |
 | ADR-028 | Media on Cloudflare R2 with Presigned URLs | Accepted | 2026-12-19 |
+| ADR-029 | Quizmaster Means Discord Rights to Manage the Server or Its Channels and Roles | Accepted | 2026-12-19 |
+| ADR-030 | Web Security Baseline: CSP, Safe Links, Allow-Listed Embeds, No Mentions | Accepted | 2026-12-19 |
+| ADR-031 | Database Privilege Baseline and Quiz-Scoped Foreign Keys | Accepted | 2026-12-19 |
+| ADR-032 | Scores Locked After Final Publish; Explicit Unpublish | Accepted | 2026-12-19 |
 
 ---
 ## ADR-001: TypeScript Monorepo with pnpm Workspaces and Turborepo
@@ -154,7 +158,7 @@ the same app.
 Any Discord server can add the bot.
 ### Decision
 `guild_id` is part of every quiz. Authorization always resolves through it: quizmaster =
-owner, *Manage Server* or a configured QM role in that guild.
+owner or a member with Discord rights to manage the server, or its channels and roles (ADR-029).
 ### Rationale
 - Pros: data is scoped by tenant from day one (adding it later means migrating every table and policy);
   permissions follow what server admins already manage in Discord.
@@ -408,12 +412,17 @@ handling everywhere. But a quiz must not be stuck if its only quizmaster disappe
 ### Decision
 Only the quiz owner (`quizzes.owner_id`, while still a QM of the guild) can edit and run a quiz.
 `owner_id` is separate from `created_by`. The guild owner or a *Manage Server* member can transfer
-ownership to another QM. Multiple QMs per quiz is a possible future addition (SPECS §15).
+ownership to another QM. Multiple QMs per quiz is a possible future addition (SPECS §16).
 ### Rationale
 - Pros: no edit races between quizmasters; simple policies (`is_quiz_owner`); one DM recipient;
   an orphaned quiz can always be recovered.
 - Cons: no help with marking on a big night; a *Manage Server* member who also plays can reach the
   quiz through a transfer. That is allowed after a logged spoiler warning, not blocked.
+### Rules
+- The owner can never be a participant of their own quiz.
+- Every transfer moves the owner's Discord overwrites, is written to the append-only `quiz_audit`,
+  and DMs the previous owner.
+- An orphaned quiz (owner no longer QM) shows admins a banner and DMs the guild owner.
 ### Consequences
 - Co-hosts later need optimistic version checks on the tables they edit. Those columns are added
   when co-hosts are built, not now.
@@ -497,8 +506,8 @@ through `SECURITY DEFINER` RPCs that check an allowed-transition table (defined 
 `ON DELETE` rules are fixed when each table is created, long before the deletion feature is built.
 Deleting a participant must not change published scores.
 ### Decision
-- Account deletion anonymises the profile ("Deleted user") instead of cascading; their signup answers
-  are deleted. Every FK gets an explicit `ON DELETE` rule in the migration that creates it.
+- Account deletion deletes the Supabase auth user (e-mail, identities) and anonymises the profile
+  ("Deleted user") instead of cascading; `profiles` has no FK to `auth.users`. Signup answers are deleted. Every FK gets an explicit `ON DELETE` rule in the migration that creates it.
 - An owner transfers their quizzes before deleting their account; otherwise the guild owner can.
 - Signup answers are purged with the answer sheets, 30 days after the quiz finishes.
 - A guild that removes the bot is marked when a Discord call says so; its web data stays.
@@ -553,6 +562,8 @@ All uploaded media goes to one private R2 bucket (supersedes the Storage part of
 prefixed by quiz (`quiz/{id}/question/…`, `quiz/{id}/answer/…`). Route handlers check access with the
 same SQL helpers as RLS and hand out short-lived presigned GET/PUT URLs. Objects are immutable and
 cached long. `media_objects` tracks size per quiz; a quiz holds at most 100 MB of question media.
+Uploads are verified after the PUT (real size and file signature) before they count as `ok`;
+unverified objects are deleted. Download URLs are on R2's endpoint, never the app's domain.
 ### Rationale
 - Pros: download traffic costs nothing; 10 GB instead of 1 GB; the quiz prefix makes duplicate, export
   and purge simple.
@@ -561,3 +572,75 @@ cached long. `media_objects` tracks size per quiz; a quiz holds at most 100 MB o
 ### Follow-ups
 - Check whether enabling R2 requires a payment method on the Cloudflare account, and set a
   billing alert if so.
+
+---
+## ADR-029: Quizmaster Means Discord Rights to Manage the Server or Its Channels and Roles
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+Through the app, a quizmaster makes the bot create channels and roles. A configurable "QM role"
+would let people without those rights in Discord do so, and a holder of that role could even add
+`@everyone` to the list and make the whole server quizmasters.
+### Decision
+A quizmaster is the guild owner or a member whose guild-level permissions include *Administrator*,
+*Manage Server*, or both *Manage Channels* and *Manage Roles*. There is no configurable QM role and
+no `guild_settings` table.
+### Rationale
+- Pros: the app never gives anyone more Discord power than they already have; nothing to configure;
+  removes a privilege-escalation path.
+- Cons: servers that want a separate quiz team must give those people channel and role rights in Discord.
+
+---
+## ADR-030: Web Security Baseline: CSP, Safe Links, Allow-Listed Embeds, No Mentions
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+The owner's browser shows content written by players: Discord posts, signup answers, team names,
+nicknames. One unsafe link or embed would run a player's script with the owner's session.
+### Decision
+- A strict Content-Security-Policy (no inline scripts; frames only from YouTube/Vimeo; media only
+  from the app, R2 and Discord's CDN).
+- Links: parsed with `new URL()`, `https:` only, `rel="noopener noreferrer"`. Video embeds from an id
+  parsed out of an allow-listed host. Markdown without raw HTML. Names and answers as plain text.
+- Bot messages never mention anyone (`allowed_mentions: {parse: []}`); roles get no permissions and
+  are not mentionable.
+### Rationale
+- Pros: closes the main cross-site scripting and ping-spam paths at once.
+- Cons: some embeds (other video sites) are not supported until added to the allow-list.
+
+---
+## ADR-031: Database Privilege Baseline and Quiz-Scoped Foreign Keys
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+Postgres lets everyone execute new functions by default, and Supabase grants table-level rights to
+the API roles. Many child tables copy `quiz_id`, which RLS trusts.
+### Decision
+- Revoke EXECUTE on functions from `PUBLIC`/`anon` by default; grant per RPC. Internal functions live
+  in a `private` schema the API does not expose. `SECURITY DEFINER` functions set `search_path = ''`
+  and take the caller only from `auth.uid()`.
+- Revoke table-level INSERT/UPDATE; grant UPDATE per column where the browser writes directly.
+  `profiles` is written only by the identity trigger; manual identity linking is off.
+- Composite foreign keys tie every copied `quiz_id` to its parent (e.g. `(team_id, quiz_id) →
+  teams(id, quiz_id)`); parent columns cannot change after insert; UPDATE policies have `WITH CHECK`.
+- A pgTAP test lists every exposed function and who can execute it.
+### Rationale
+- Pros: an RLS mistake in one table cannot be used to write into another quiz; server-only functions
+  cannot be called from the browser.
+- Cons: more grants to maintain in each migration (checked by the test).
+
+---
+## ADR-032: Scores Locked After Final Publish; Explicit Unpublish
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+"Published results never change" (ADR-018) and "marking can go on in any state" contradicted each
+other.
+### Decision
+After `final_published_at` is set, every score write is refused: marking, awards, first bonus, and
+team changes that affect totals. "Unpublish to correct" clears `final_published_at` and
+`frozen_team_id`, is logged in `quiz_audit`, and the owner publishes again. Reopening a round after an
+answer reveal is allowed with a logged warning; never after the final publish.
+### Rationale
+- Pros: final results are stable unless the owner deliberately unpublishes; every change is traceable.
+- Cons: one extra step for late corrections.
