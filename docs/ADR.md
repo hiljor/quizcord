@@ -42,6 +42,7 @@ Key architectural decisions for quizcord. Each ADR has:
 | ADR-031 | Database Privilege Baseline and Quiz-Scoped Foreign Keys | Accepted | 2026-12-19 |
 | ADR-032 | Scores Locked After Final Publish; Explicit Unpublish | Accepted | 2026-12-19 |
 | ADR-033 | Operator Allow-List of Discord Servers in v1 | Accepted | 2026-12-19 |
+| ADR-034 | Non-Commercial Hosting on Free Tiers | Accepted | 2026-12-19 |
 
 ---
 ## ADR-001: TypeScript Monorepo with pnpm Workspaces and Turborepo
@@ -132,8 +133,11 @@ use Discord's HTTP interactions endpoint, which Discord calls like a webhook.
   checks on demand instead (cached membership, SPECS §4).
 - Alternatives: gateway bot with discord.js on a small VM (always-on cost and operations work).
 ### Consequences
-- The *Server Members* privileged intent must be enabled in the Discord developer portal for member
-  search. Discord requires verification only beyond 100 servers.
+- Two privileged intents must be enabled in the Discord developer portal: *Server Members* (member
+  lists and search) and *Message Content* (reading attachments and links of posts in Discord rounds and
+  the zip export; it applies to REST reads too). *Presence* is not needed. Discord requires
+  verification only beyond 100 servers.
+- Separate Discord applications for test (staging + local) and prod, each with its own bot token.
 
 ---
 ## ADR-005: Next.js on Vercel; Route Handlers as the Server Layer
@@ -229,14 +233,23 @@ Totals are sums.
 ### Context
 Supabase's free tier allows two projects. Supabase branching is a paid feature.
 ### Decision
-`quizcord-staging` holds exactly what is on `main`: it is migrated on every merge, before prod. Pull
-requests never touch it; they run against the local CLI stack in CI. Staging backs Vercel preview
-deployments and a test Discord server. `quizcord-prod` backs production.
+Two Supabase projects in eu-west-1: "Quizcord dev" (staging, ref `soryumvqoazvzbklasno`) and
+"Quizcord" (prod, ref `chazrvqduwmvsecfwnym`). Staging holds exactly what is on `main`: it is migrated
+and deployed on every merge, before prod. Pull requests never touch it; they run against the local CLI
+stack in CI. Each has its own Vercel project with a fixed address: `quizcord-staging` and `quizcord`
+on `vercel.app` (no custom domain in v1). Staging uses the test Discord application and a test server.
+There are no per-PR preview deployments: their addresses change every time, so Discord login cannot
+work there, and they would run PR code with staging secrets.
 ### Rationale
 - Pros: migrations reach a hosted database before prod; staging never holds migrations from
   abandoned or parallel PRs, so its history stays the same as prod's.
 - Cons: a PR's migration first runs on a hosted database after merge; two sets of secrets; staging
-  also pauses when idle (CI checks for that and fails clearly).
+  also pauses when idle. Its daily cron touches the database to keep it active; if it is paused
+  anyway, CI fails with a link to the dashboard, where it can only be restored by hand.
+### Consequences
+- Hosted Auth and API settings are kept in `supabase/config.jsonc` with one `remotes` block per
+  project (site URL, redirect URLs, Discord credentials through `env()`). `config push` is run by hand
+  after `config diff`; CI only runs `config diff --exit-code` and fails on drift.
 
 ---
 ## ADR-011: CI/CD with GitHub Actions; Migrate Before Deploy
@@ -245,10 +258,15 @@ deployments and a test Discord server. `quizcord-prod` backs production.
 ### Context
 Every push to `main` should update production automatically.
 ### Decision
-- **Pull request:** install → lint → typecheck → unit tests → start a local Supabase stack →
-  apply migrations → database tests → Playwright e2e → Vercel preview deploy (against staging).
-- **Push to `main`:** the same checks, then `supabase db push` to staging, then to prod, then the production deploy
-  (Vercel CLI from the workflow, Vercel's Git auto-deploy turned off), then registering slash commands.
+- **Pull request (`ci.yml`):** install → format → lint → typecheck → unit tests → start a local
+  Supabase stack → apply migrations → database tests → Playwright e2e. No secrets, no deploys.
+- **Push to `main` (`deploy.yml`, separate from CI):** after the checks pass, in one chain of jobs:
+  staging paused-check + `config diff` → `supabase db push` to staging → staging deploy → smoke check
+  → prod paused-check + `config diff` → `db push` to prod → prod deploy → registering slash commands.
+  The workflow has its own concurrency group that is **never cancelled**, so a second merge waits
+  instead of stopping a deploy halfway through a migration.
+- Deploys use the Vercel CLI (`vercel pull`, `vercel build --prod`, `vercel deploy --prebuilt --prod`);
+  Vercel's Git integration is not connected. Prod deploys run automatically once staging passes.
 - Migrations follow **expand → migrate → contract**: a migration must work with the code that is
   still running (add a column first, ship code using it, drop the old column in a later release).
 ### Rationale
@@ -257,11 +275,19 @@ Every push to `main` should update production automatically.
 - Alternatives: Vercel Git auto-deploy plus a separate migration job (they race, and new code can
   hit an old schema).
 ### Consequences
-- Secrets in GitHub Actions: `SUPABASE_ACCESS_TOKEN`, DB passwords, `VERCEL_TOKEN`,
-  Discord bot token per environment. Use GitHub Environments (`staging`, `production`) so prod secrets
-  are only available to jobs on `main`. Never use `pull_request_target` with secrets: the repo is
-  public, and that trigger runs fork code with the base repo's secrets.
+- GitHub Environments `staging` and `production`, both limited to `main`, hold only what deploys
+  need: a Supabase access token scoped to that one project, its database password, `VERCEL_TOKEN`, the
+  Vercel project id and the Discord token for registering commands. Runtime secrets (service-role key,
+  bot token, R2 keys, `CRON_SECRET`) live in each Vercel project's environment variables, not in
+  GitHub. Pull requests from forks and Dependabot get no secrets, so nothing on a PR may need one.
+- Never use `pull_request_target`: the repo is public, and that trigger runs fork code with the base
+  repo's secrets. Workflows from outside contributors need approval before they run.
+- `main` is protected by a ruleset: changes through a PR, the CI `check` job must pass, no force-push,
+  no deletion.
 - A bad migration is fixed forward with a new migration; there are no down-migrations.
+- **Rollback:** Vercel Hobby can only roll back to the previous deployment, and after a rollback new
+  deploys do not go live until promoted (`vercel promote`). Because the old code must still work on
+  the new schema, a column is dropped (contract) at least one release after the code stopped using it.
 
 ---
 ## ADR-012: Test Strategy: Unit, Database (RLS), End-to-End
@@ -600,9 +626,16 @@ never against what refers to it. Download URLs are on R2's endpoint, never the a
   and purge simple.
 - Cons: one more account and set of secrets; access rules live in route handlers instead of Storage
   policies, so they need their own tests (ADR-012); R2 needs a CORS rule for browser uploads.
+- Two buckets, staging and prod, in Cloudflare's **EU jurisdiction** (fixed at creation), so files
+  stay in the EU like the database. The endpoint is `*.eu.r2.cloudflarestorage.com`. Storage location
+  does not limit who can use the app: participants and quizmasters anywhere can upload and view.
+- Each Vercel project gets an R2 token scoped to its own bucket.
+- CORS: exact origins (the environment's own address, plus `http://localhost:3000` on staging only),
+  methods `PUT` and `GET`, allowed header `content-type`, exposed header `ETag`.
+- A lifecycle rule deletes objects under `pending/` after 1 day, in case the daily cleanup misses them.
 ### Follow-ups
-- Check whether enabling R2 requires a payment method on the Cloudflare account, and set a
-  billing alert if so.
+- If enabling R2 asks for a payment method, add one and set a billing notification; the 80 % upload
+  switch (ADR-033) stays the hard stop.
 
 ---
 ## ADR-029: Quizmaster Means Discord Rights to Manage the Server or Its Channels and Roles
@@ -697,3 +730,14 @@ quizmasters, and the bot does nothing there. A global switch stops uploads past 
 - Cons: new communities wait for a manual approval; the operator page is one more screen to secure
   (operator check in RLS and route handlers, tested).
 - Alternatives: open with per-server caps (more limits to build and tune); open without caps.
+
+---
+## ADR-034: Non-Commercial Hosting on Free Tiers
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+Vercel's Hobby plan is for personal, non-commercial use only. The other free tiers have their own terms.
+### Decision
+quizcord v1 has no donations, ads or paid features.
+### Consequences
+- Any later plan to take money must include moving off Vercel Hobby (or onto a paid plan) first.
