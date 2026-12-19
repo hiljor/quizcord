@@ -26,8 +26,9 @@ Key architectural decisions for quizcord. Each ADR has:
 | ADR-015 | Discord Channels Created Up Front, Hidden Until Release | Accepted | 2026-12-19 |
 | ADR-016 | 30-Day Answer Retention, DM Warnings, Browser-Built Zip Export | Accepted | 2026-12-19 |
 | ADR-017 | English UI Through i18n; AGPL-3.0 Licence | Accepted | 2026-12-19 |
-| ADR-018 | Extra Awards in the Same Ledger; Person Points Count for Their Team | Accepted | 2026-12-19 |
+| ADR-018 | Extra Awards in the Same Ledger; Person Points Follow the Person | Accepted | 2026-12-19 |
 | ADR-019 | Bot-Managed Organisation Channels: Team Voice and Custom Channels | Accepted | 2026-12-19 |
+| ADR-020 | One Quizmaster per Quiz in v1 | Accepted | 2026-12-19 |
 
 ---
 ## ADR-001: TypeScript Monorepo with pnpm Workspaces and Turborepo
@@ -332,7 +333,7 @@ The free tier has 1 GB of storage. Quizmasters want to keep their quiz data.
 - AGPL keeps hosted forks open. It deters some commercial reuse, which is acceptable for this project.
 
 ---
-## ADR-018: Extra Awards in the Same Ledger; Person Points Count for Their Team
+## ADR-018: Extra Awards in the Same Ledger; Person Points Follow the Person
 - Status: Accepted
 - Date: 2026-12-19
 ### Context
@@ -340,14 +341,15 @@ Quizzes have awards outside the rounds ("Best dressed", "Funniest team"). Winner
 single people, mixed, across teams. Their points count toward team totals.
 ### Decision
 `extra_awards` holds the categories. Each winner is a `score_entries` row of kind `extra` with
-`extra_award_id`, plus `user_id` for a person. A person's row stores the team they were in when the
-points were given.
+`extra_award_id` and exactly one of `team_id`, `user_id` (person) or `guest_name` (typed name, no
+team). Person points are counted for the person's **current** team when totals are computed.
 ### Rationale
 - Pros: one ledger, one way to total and publish scores; the scoreboard groups by award without
-  special cases; storing the team keeps totals stable if someone changes team later.
-- Cons: a person moved to another team keeps their old points on the old team (deliberate; the QM
-  can add an adjustment).
-- Alternatives: a separate award-winners table summed into totals (two sources of points to keep in sync).
+  special cases; points given to a person follow that person, as the owner expects.
+- Cons: moving a person changes two team totals; the owner corrects with `adjustment` entries if
+  that is not wanted. Guest names never count for a team.
+- Alternatives: store the team at award time (totals stable, but points stay behind when someone
+  moves); a separate award-winners table (two sources of points to keep in sync).
 
 ---
 ## ADR-019: Bot-Managed Organisation Channels: Team Voice and Custom Channels
@@ -357,8 +359,27 @@ points were given.
 Running a quiz night also means info channels, a costume contest channel and somewhere for each team to talk.
 ### Decision
 Discord setup for a quiz also creates one voice channel per team (`team_only` by default or
-`everyone_sees`) and the QM's custom text/voice channels in the quiz category. These channels are for
+`everyone_sees`) and the QM's custom text/voice channels in the quiz category. Custom channels
+default to participants read-only; the quiz owner can always read and post. These channels are for
 organisation only and have no links to rounds, the slideshow or scoring.
 ### Rationale
 - Pros: the whole Discord layout of a quiz comes from one setup click and goes away with one cleanup click.
 - Cons: more permission overwrites to get right; covered by the same Discord client tests as roles.
+
+---
+## ADR-020: One Quizmaster per Quiz in v1
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+Several quizmasters editing questions, marking and awards at the same time would need conflict
+handling everywhere.
+### Decision
+Only the quiz owner (its creator, while still a QM of the guild) can edit and run a quiz. Other QMs
+create their own quizzes. Multiple QMs per quiz is a possible future addition (SPECS §14).
+### Rationale
+- Pros: no edit races between quizmasters; simpler RLS (`is_quiz_owner`); retention DMs have one recipient.
+- Cons: no help with marking on a big night; if the owner loses QM rights, nobody can run the quiz
+  until ownership transfer exists.
+### Consequences
+- Keep the door open: tables that a co-host would edit get a `version` column when they are built,
+  so optimistic checks can be added later without migrating data.

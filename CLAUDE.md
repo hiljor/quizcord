@@ -21,4 +21,5 @@ noreply address) and push only to `github.com/hiljor/*`.
   `plans/YYYY-MM-DD-*.md` (per-epic design + implementation plans). Keep them in sync with code.
 - Stack and layout: see `docs/ADR.md` (pnpm + Turborepo monorepo, TypeScript, Next.js,
   Supabase, Discord REST bot).
+- No licensed media ships with the app: sounds, images and fonts must be CC0 / open-licensed or generated.
 - Ask the user when a change needs a design decision not covered by the docs.

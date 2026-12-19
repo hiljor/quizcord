@@ -18,7 +18,7 @@ Each epic gets a design + plan in `plans/` when work on it starts, and a GitHub 
 | 7 | Running a round | 6 | Release all / next question, web answer sheet (per question, free text, pasted images), versioned saves, close |
 | 8 | Discord-submitted rounds | 7 | Live view of round channel posts grouped by team, filtered by allowed kinds |
 | 9 | Marking & scoring | 7 | Marking view, score ledger with QM-only comments, first bonus, score settings, per-round and final publish |
-| 9b | Extra awards | 9 | Award categories, person/team entities, points, publish per score settings, scoreboard columns |
+| 9b | Extra awards | 9 | Award categories, team/person/guest entities with type-to-search (username, nickname), points, publish per score settings, scoreboard columns |
 | 10 | Slideshow | 3, 9, 9b | Slides, keyboard navigation, reveal answer with missing-submission warning, live reveal on the web, award reveal animation + fanfare, final scoreboard, follow-presenter |
 | 11 | Export & retention | 9 | Browser-built zip incl. Discord posts, daily Vercel Cron: 30-day purge + DM notices on days 2/10/20/29, storage usage |
 | 12 | Polish | 10, 11 | Slash commands, data deletion for participants, README with screenshots |
