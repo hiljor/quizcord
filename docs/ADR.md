@@ -13,14 +13,19 @@ Key architectural decisions for quizcord. Each ADR has:
 | ADR-002 | Supabase as Backend; Row Level Security as the Authorization Layer | Accepted | 2026-12-17 |
 | ADR-003 | Discord OAuth as the Only Sign-in Method | Accepted | 2026-12-17 |
 | ADR-004 | Discord Bot over REST Only, No Gateway Connection | Accepted | 2026-12-17 |
-| ADR-005 | Next.js on Vercel; Route Handlers as the Server Layer | Proposed | 2026-12-17 |
+| ADR-005 | Next.js on Vercel; Route Handlers as the Server Layer | Accepted | 2026-12-17 |
 | ADR-006 | Multi-Guild Tenancy: Every Quiz Belongs to One Guild | Accepted | 2026-12-17 |
 | ADR-007 | App-Managed Team Roles in Discord | Accepted | 2026-12-17 |
 | ADR-008 | One Shared Answer Sheet per Team and Round; Last Save Wins | Accepted | 2026-12-17 |
 | ADR-009 | Scoring as an Append-Only Ledger of Typed Awards | Accepted | 2026-12-17 |
-| ADR-010 | Two Supabase Projects: Staging and Production | Proposed | 2026-12-17 |
-| ADR-011 | CI/CD with GitHub Actions; Migrate Before Deploy | Proposed | 2026-12-17 |
-| ADR-012 | Test Strategy: Unit, Database (RLS), End-to-End | Proposed | 2026-12-17 |
+| ADR-010 | Two Supabase Projects: Staging and Production | Accepted | 2026-12-17 |
+| ADR-011 | CI/CD with GitHub Actions; Migrate Before Deploy | Accepted | 2026-12-17 |
+| ADR-012 | Test Strategy: Unit, Database (RLS), End-to-End | Accepted | 2026-12-17 |
+| ADR-013 | No Automatic Round Deadlines; Daily Vercel Cron for Retention | Accepted | 2026-12-19 |
+| ADR-014 | Discord-Submitted Rounds Are Read Live, Never Stored | Accepted | 2026-12-19 |
+| ADR-015 | Discord Channels Created Up Front, Hidden Until Release | Accepted | 2026-12-19 |
+| ADR-016 | 30-Day Answer Retention, DM Warnings, Browser-Built Zip Export | Accepted | 2026-12-19 |
+| ADR-017 | English UI Through i18n; AGPL-3.0 Licence | Accepted | 2026-12-19 |
 
 ---
 ## ADR-001: TypeScript Monorepo with pnpm Workspaces and Turborepo
@@ -90,6 +95,7 @@ Supabase Auth with the Discord provider only, scopes `identify guilds`.
 ### Consequences
 - Permissions are checked with the bot token, not the user's OAuth token: Supabase does not refresh
   provider tokens (see SPECS §4).
+- No `email` scope: the app stores no e-mail addresses. Notifications go out as bot DMs (ADR-016).
 
 ---
 ## ADR-004: Discord Bot over REST Only, No Gateway Connection
@@ -113,7 +119,7 @@ use Discord's HTTP interactions endpoint, which Discord calls like a webhook.
 
 ---
 ## ADR-005: Next.js on Vercel; Route Handlers as the Server Layer
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-17
 ### Context
 The server-side code (Discord calls, service-role operations) needs to run somewhere for free.
@@ -190,7 +196,7 @@ Totals are sums. First-bonus rows are generated when a round closes and can be e
 
 ---
 ## ADR-010: Two Supabase Projects: Staging and Production
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-17
 ### Context
 Supabase's free tier allows two projects. Supabase branching is a paid feature.
@@ -204,7 +210,7 @@ production. Local development uses the Supabase CLI stack (Docker).
 
 ---
 ## ADR-011: CI/CD with GitHub Actions; Migrate Before Deploy
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-17
 ### Context
 Every push to `main` should update production automatically.
@@ -227,7 +233,7 @@ Every push to `main` should update production automatically.
 
 ---
 ## ADR-012: Test Strategy: Unit, Database (RLS), End-to-End
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-17
 ### Decision
 - **Unit (Vitest):** `packages/core` (scoring, first-bonus ranking, validation) and `packages/discord`
@@ -239,3 +245,86 @@ Every push to `main` should update production automatically.
   in CI); Discord REST is mocked at the HTTP layer. Flows: signup → team → release → submit → mark → scoreboard.
 ### Rationale
 - RLS is the security boundary, so it gets the most direct tests. E2E covers the wiring, not every rule.
+
+---
+## ADR-013: No Automatic Round Deadlines; Daily Vercel Cron for Retention
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+Nothing in the stack runs all the time (ADR-004). Automatic round deadlines would need a scheduler
+with minute precision; retention needs a daily job.
+### Decision
+Rounds are closed by the QM only. Retention (DM notices, purge) runs once a day through Vercel Cron
+(the Hobby plan allows daily jobs). It calls a route handler that checks `CRON_SECRET`.
+### Rationale
+- Pros: all logic stays in TypeScript; no scheduler inside the database; one fewer moving part
+  during a live quiz.
+- Cons: no countdown rounds; Hobby cron may run at any time within its hour.
+- Alternatives: Supabase `pg_cron` + `pg_net` (minute precision, but logic split between SQL and
+  route handlers; rejected together with automatic deadlines); GitHub Actions schedule (can lag a lot).
+### Consequences
+- The daily job must be idempotent: `retention_notices` records what was sent so a rerun never DMs twice.
+
+---
+## ADR-014: Discord-Submitted Rounds Are Read Live, Never Stored
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+Some rounds (e.g. an art round) are answered with images, music or live demos in Discord. Copying
+those files would use up the free storage.
+### Decision
+Rounds with `submission_mode = discord` have no answer sheet. The QM's view reads the round channel
+through the bot when it is opened. A post counts when it has an attachment of an allowed kind or a
+link; text-only posts are ignored. Posts are assigned to teams by their author's team. Nothing is
+written to the database; only the zip export fetches the files, at download time.
+### Rationale
+- Pros: no storage use; Discord is the natural place for live and media-heavy answers.
+- Cons: needs the privileged Message Content intent; posts deleted in Discord are gone for the app
+  too; no first bonus (there is no single "done" moment), so the QM gives it by hand.
+
+---
+## ADR-015: Discord Channels Created Up Front, Hidden Until Release
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+If the website is down during a quiz night, the quiz must still be runnable in Discord.
+### Decision
+Quiz setup creates the quiz category and every round channel, hidden from team roles. Release makes
+a channel visible. Questions can be posted when released (`live`) or ahead of time into the hidden
+channel (`prepost`), so that release is only a visibility change.
+### Rationale
+- Pros: the Discord side of the quiz exists before the night; with `prepost` the QM can reveal
+  rounds by hand in Discord's channel settings if the app is unreachable.
+- Cons: more channels to tidy up (the cleanup action deletes the category); `prepost` cannot release
+  one question at a time.
+
+---
+## ADR-016: 30-Day Answer Retention, DM Warnings, Browser-Built Zip Export
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+The free tier has 1 GB of storage. Quizmasters want to keep their quiz data.
+### Decision
+- Answer sheets and answer images are deleted 30 days after the quiz finishes, exported or not.
+  Quizzes, questions and scores are kept.
+- Hosts get bot DMs on days 2, 10, 20 and 29 until the quiz is exported.
+- The export zip is built in the browser by streaming files from signed URLs and a Discord-proxy route.
+### Rationale
+- Pros: storage use stays predictable; no e-mail provider, domain or stored e-mail addresses; the export
+  runs on the user's machine, not within serverless memory and time limits.
+- Cons: DMs can be blocked by user settings (fallback: banner on the quiz page); a browser zip of a
+  large quiz depends on the user's connection staying up.
+- Alternatives: e-mail via a provider (needs a domain and stores personal data); server-side zip
+  (hits function limits).
+
+---
+## ADR-017: English UI Through i18n; AGPL-3.0 Licence
+- Status: Accepted
+- Date: 2026-12-19
+### Decision
+- All UI strings go through `next-intl` with English as the only locale for now.
+- The repository is public under **AGPL-3.0**: anyone who runs a modified version as a service must
+  publish their source.
+### Rationale
+- Adding a language later is translation work only, not a rewrite.
+- AGPL keeps hosted forks open. It deters some commercial reuse, which is acceptable for this project.
