@@ -12,7 +12,7 @@ before any feature that depends on them.
 | # | Epic | Depends on | Outcome |
 |---|------|------------|---------|
 | 0 | Foundation | – | pnpm + Turborepo skeleton, lint/typecheck/Vitest, `next-intl`, CI on PRs (no `pull_request_target`), Supabase CLI local stack, `Snowflake` type + zod schemas in `packages/core` (ADR-021), security headers + CSP and safe link/embed/markdown helpers (ADR-030) |
-| 1 | Hosting & deploy | 0 | Supabase staging + prod, Vercel project, Cloudflare R2 bucket (+ CORS, billing check), Discord apps (test + prod) with privileged intents, deploy-on-main pipeline with paused-project check (ADR-010/011); check Realtime free-tier limits |
+| 1 | Hosting & deploy | 0 | Supabase staging + prod (done) with `remotes` config blocks + `config diff` drift check, Vercel projects `quizcord-staging` + `quizcord` (Git integration off), R2 buckets staging + prod in EU (+ CORS, lifecycle, scoped tokens, billing check), Discord apps test + prod (Server Members + Message Content), GitHub Environments with project-scoped tokens, `deploy.yml` (never cancelled: staging migrate → deploy → smoke → prod), daily cron touching the DB, branch ruleset on `main`, fork-workflow approval, rollback runbook (ADR-010/011/028/034) |
 | 2 | Auth, guilds & data rules | 1 | Discord sign-in only (other providers off + refused by trigger, server-side code exchange, provider tokens stripped, Auth-settings CI check, exact redirect URLs, no-email message), operator bootstrap + `/operator` allow-list page (ADR-033), CSRF/Origin checks, trusted id trigger + one-Discord-identity trigger (ADR-021), profiles, "Add to Discord" with guild check, QM check from Discord permissions (ADR-029) + cache with TTL/grace/negative caching (ADR-022), privilege baseline + composite FKs + `private` schema (ADR-031), `rate_limits`, `quiz_audit`, RPC + transition-table pattern (ADR-024), FK/`ON DELETE` + anonymisation rules (ADR-025), private Realtime topics + policies (ADR-027), R2 presign + upload verification + access checks (ADR-028), pgTAP harness with per-actor tests |
 | 3 | Quiz builder | 2 | Quizzes (owner + transfer with DM, orphan banner, spoiler warning), rounds (submission mode, posting rights, first bonus), questions (text, multi-part, multiple choice; image/audio to R2, video links), answers + owner notes + solution media, per-quiz media cap, duplicate quiz (any guild where the user is QM) |
 | 4 | Signup | 2 | Signup form (text, long text, single/multi choice), membership check, teammate picker + free text, capacity + waitlist |
@@ -28,7 +28,7 @@ before any feature that depends on them.
 | 12 | Polish | 10, 11 | Slash commands, account deletion UI (rules already in place from epic 2), README with screenshots |
 
 ## Phase 0 checklist
-- [ ] Create GitHub repo `hiljor/quizcord`
-- [ ] Monorepo skeleton (`apps/web`, `packages/core`, `packages/discord`, `packages/db`, `supabase/`)
-- [ ] CI workflow: lint, typecheck, unit tests
-- [ ] Branch protection on `main`: PR + green checks
+- [x] Create GitHub repo `hiljor/quizcord`
+- [x] Monorepo skeleton (`apps/web`, `packages/core`, `supabase/`; `packages/discord` and `packages/db` come with epics 2 and 4a)
+- [x] CI workflow: format, lint, typecheck, unit tests, build
+- [ ] Branch ruleset on `main`: PR + green `check` job, no force-push (epic 1)

@@ -712,10 +712,18 @@ verification below 100 servers.
   checks that a team B member cannot join team A's topic.
 - Payloads carry **ids and version numbers only**. Clients refetch the data through RLS, so a
   Broadcast message can never leak data the reader may not see.
-- Capacity: the Supabase Free tier caps concurrent Realtime connections and messages per second
-  (check the current numbers in epic 1). Each browser tab uses one connection with all its topics.
-- **Fallback:** if Realtime refuses a connection (cap reached) or drops, the page polls the quiz state
-  every 5 seconds, straight from Supabase (not through Vercel functions), until Realtime is back. The quiz works without Realtime, only slower.
+- **Capacity:** the Supabase Free tier allows 200 concurrent Realtime connections and 100 messages
+  per second, where a message is counted for each client it is delivered to. One release on
+  `quiz:{id}` with 150 open tabs is about 150 messages, so past the limit Supabase disconnects
+  clients (`tenant_events`). Each browser tab uses one connection with all its topics. Therefore:
+  - The server sends at most one event per topic per 2 seconds and merges what happens in between
+    (e.g. "Release all" is one event, not one per question).
+  - Clients wait a random 0–2 seconds before refetching, so the refetches don't all arrive at once.
+  - The presenter's slide changes are sent at most once per second; the last one wins.
+- **Polling is a normal path, not only a fallback:** if Realtime refuses a connection (cap reached),
+  disconnects with `tenant_events`, or drops, the page polls the quiz state every 5 seconds, straight
+  from Supabase (not through Vercel functions), until Realtime is back. The quiz works without
+  Realtime, only slower, and the e2e tests run once with Realtime turned off.
 - Draft saves are limited to one per second per user (in the save RPC), and draft broadcasts are
   coalesced.
 
@@ -817,11 +825,19 @@ this order, so the important parts finish even if the run is cut short:
 
 ---
 ## 13. Environments
-- Local: Supabase CLI stack (Docker) + a local R2 stand-in (MinIO or a dev bucket).
+| Environment | Supabase project | Vercel project | Discord app | R2 bucket |
+|---|---|---|---|---|
+| Local | CLI stack (Docker) | `pnpm dev` | test | staging bucket |
+| Staging | Quizcord dev (`soryumvqoazvzbklasno`) | `quizcord-staging` (vercel.app) | test | staging (EU) |
+| Prod | Quizcord (`chazrvqduwmvsecfwnym`) | `quizcord` (vercel.app) | prod | prod (EU) |
+
 - **Staging tracks `main`** (ADR-010): pull requests run all tests against the local stack in CI;
-  merges to `main` migrate staging, then prod. Preview deploys use staging.
-- CI checks that a Supabase project is not paused before migrating, and fails with a clear message if it is.
-- Workflows never use `pull_request_target` with secrets (public repo: forks must not reach secrets).
+  merges to `main` migrate and deploy staging, run a smoke check, then migrate and deploy prod
+  (ADR-011). There are no per-PR preview deployments.
+- CI checks that a Supabase project is not paused before migrating, and fails with a link to the
+  dashboard if it is. Both projects' daily cron touches the database, so neither should pause.
+- Hosted Auth settings are compared with `supabase/config.jsonc` on every deploy (`config diff`).
+- Workflows never use `pull_request_target` (public repo: forks must not reach secrets).
 
 ---
 ## 14. Non-functional
