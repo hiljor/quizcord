@@ -412,7 +412,8 @@ ownership to another QM. Multiple QMs per quiz is a possible future addition (SP
 ### Rationale
 - Pros: no edit races between quizmasters; simple policies (`is_quiz_owner`); one DM recipient;
   an orphaned quiz can always be recovered.
-- Cons: no help with marking on a big night.
+- Cons: no help with marking on a big night; a *Manage Server* member who also plays can reach the
+  quiz through a transfer. That is allowed after a logged spoiler warning, not blocked.
 ### Consequences
 - Co-hosts later need optimistic version checks on the tables they edit. Those columns are added
   when co-hosts are built, not now.

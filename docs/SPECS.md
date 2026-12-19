@@ -98,6 +98,18 @@ each other's edits. Other QMs create their own quizzes. Co-quizmasters are a pos
 transfer ownership to any QM of the guild with a "Transfer owner" action (an RPC). That covers an
 owner who leaves the server, loses QM rights or deletes their account.
 
+**Spoiler warning:** if the person doing an action that would show them quiz content they should not
+see as a player is also a **participant** of that quiz (signed up or in a team), the app shows a
+warning first: "You are a participant in this quiz. Continuing shows you questions and answers that
+other players can't see yet." They must confirm; it never blocks. This applies to transferring
+ownership (to themselves or to someone else, since the transfer screen shows the quiz) and to
+opening the owner's views of a quiz they joined as a player. The confirmation is logged on the quiz
+(who, when, which action), so the owner can see it.
+
+Discord note: members with the *Administrator* permission see every channel, including hidden round
+channels with pre-posted questions. The app cannot prevent that; the setup screen tells the owner
+that `prepost` is visible to server admins.
+
 ---
 ## 5. Data model (Postgres, Supabase)
 
