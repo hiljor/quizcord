@@ -9,7 +9,9 @@ channel per round, where the bot posts the questions. Teams also see the questio
 and the quizmaster can present the quiz as a slideshow. Teams submit their answers per round on
 the website, or in Discord for rounds like an art round. The quizmaster marks the answers and
 reveals the correct ones in the slideshow. Scores (correct, funny, first) are published per round
-or at the end.
+or at the end. Extra awards such as "Best dressed" give points to people or teams outside the rounds,
+and are revealed with an animation in the slideshow. The bot also sets up voice channels per team and
+custom channels (e.g. `#info`, `#costume-contest`) to help organise the evening.
 
 Any Discord server can add the bot. Every quiz belongs to exactly one server (guild).
 
@@ -25,10 +27,14 @@ Any Discord server can add the bot. Every quiz belongs to exactly one server (gu
 | **Question** | Prompt, optional media, answer format, the correct answer (hidden until revealed) and max points (a guide, not a cap). |
 | **Submission mode** | Per round: `web` (answer sheet on the website, default) or `discord` (teams post files/links in the round channel). |
 | **Signup** | A participant's registration: form answers + preferred teammates. Status `confirmed` or `waitlisted`. |
-| **Team** | A group of participants with a Discord role (name + colour) managed by the app. |
+| **Team** | A group of participants with a Discord role (name + colour) and a voice channel, managed by the app. |
 | **Answer sheet** | One team's shared answers for one `web` round. Saving it again replaces it (last save wins). |
 | **Submitted at** | Time of the *latest* save of an answer sheet. Earlier saves are not kept. |
-| **Award** | A points entry for a team: kind `correct`, `funny`, `first` or `adjustment`; any value, negative or above max allowed; optional QM-only comment. |
+| **Score entry** | A points row for a team: kind `correct`, `funny`, `first`, `adjustment` or `extra`. Any value: negative, decimal, above max. Optional QM-only comment. |
+| **Extra award** | A quiz-level award category outside the rounds, e.g. "Best dressed", "Funniest team". Its winners are one or more entities. |
+| **Entity** | An extra award winner: a team, or a single person. Several entities per award, mixed people and teams, from the same or different teams. |
+| **Team voice channel** | A Discord voice channel per team, created by the bot. |
+| **Custom channel** | A text or voice channel the QM adds to the quiz category for organisation (e.g. `#info`). Not part of rounds, presenting or scoring. |
 | **First bonus** | Per-round list of points by submission rank. Default `{1}` for `web` rounds; not available for `discord` rounds. |
 | **Release** | Making a round's questions visible to teams (web + Discord). |
 | **Reveal** | Showing a question's correct answer, from the slideshow, live to all teams. |
@@ -80,14 +86,20 @@ quizzes           (id, guild_id, title, description, status, starts_at, created_
                    discord_category_id, default_team_can_post bool default false,
                    score_timing  'per_round' | 'end_only'  default 'end_only',
                    score_visibility 'everyone' | 'own_only' default 'own_only',
+                   team_voice_visibility 'team_only' | 'everyone_sees' default 'team_only',
+                   awards_enabled bool default true,
+                   award_points_on_slide bool default false,                -- forced false when end_only
                    final_published_at, finished_at, exported_at, answers_purged_at,
                    duplicated_from)
 quiz_hosts        (quiz_id, user_id, first_seen_at)
 signup_forms      (quiz_id, opens_at, closes_at, capacity int null, fields jsonb)
 signups           (id, quiz_id, user_id, answers jsonb, preferred_teammate_ids text[],
                    preferred_teammates_text, status 'confirmed'|'waitlisted', created_at)
-teams             (id, quiz_id, name, color int, discord_role_id)
+teams             (id, quiz_id, name, color int, discord_role_id, discord_voice_channel_id)
 team_members      (team_id, user_id)
+
+quiz_channels     (id, quiz_id, position, name, type 'text'|'voice',
+                   visibility 'participants'|'everyone', team_can_post bool, discord_channel_id)
 
 rounds            (id, quiz_id, position, title, status, submission_mode 'web'|'discord',
                    discord_channel_id, team_can_post bool null,               -- null = quiz default
@@ -101,7 +113,10 @@ question_answers  (question_id, answer jsonb, notes)                        -- �
 
 answer_sheets     (id, round_id, team_id, per_question jsonb, free_text, image_paths text[],
                    submitted_at, submitted_by, version int)                 -- unique (round_id, team_id)
-awards            (id, quiz_id, team_id, round_id, question_id null, kind, points numeric(6,2),
+extra_awards      (id, quiz_id, position, title, description, scores_published_at, revealed_at)
+score_entries     (id, quiz_id, team_id, kind, points numeric,
+                   round_id null, question_id null,                         -- round kinds
+                   extra_award_id null, user_id null,                       -- kind 'extra'; user_id = person entity
                    comment, created_by, created_at)                         -- comment: QM-only
 discord_messages  (id, quiz_id, round_id, question_id, channel_id, message_id)
 exports           (id, quiz_id, requested_by, created_at)
@@ -115,9 +130,12 @@ Notes:
   (an external link shown as an embed). Video is never uploaded (§12).
 - `question_answers` is its own table. RLS lets team members read a row only when the question's
   `answer_revealed_at` is set.
-- `awards.comment` is hidden from teams with a view: teams read `team_awards` (no comment column),
-  never `awards` directly.
-- Points are `numeric(6,2)` so half points work.
+- `score_entries.comment` is hidden from teams with a view: teams read `team_score_entries` (no
+  comment column), never the table directly.
+- Points are `numeric` everywhere: negative and decimal values are always allowed.
+- An extra award winner is one `score_entries` row of kind `extra`. A team entity has `user_id` null.
+  A person entity has `user_id` set and `team_id` = the person's team when the points are given.
+  So person points count toward their team total, and the breakdown can still show who earned them.
 
 ---
 ## 6. Quiz lifecycle
@@ -139,7 +157,7 @@ draft ──release──► open ──close──► closed ──(marking)─
 - **release:** the QM chooses at release time between **Release all** (the main button) and
   **Release next question**. Released questions show on the website (Realtime) and in Discord (§9.2).
 - **close:** always by the QM (no automatic deadlines). Answer sheets are locked, posting in the
-  round channel is turned off; for `web` rounds the first-bonus awards are generated (§8).
+  round channel is turned off; for `web` rounds the first-bonus entries are generated (§8).
 - **Reveal** and **score publish** do not depend on each other or on the round state, except as noted
   in §7.6 and §8.
 
@@ -162,17 +180,27 @@ draft ──release──► open ──close──► closed ──(marking)─
 
 ### 7.3 Teams and Discord roles
 1. The QM creates teams, using the signups list and teammate preferences.
-2. Creating a team creates a Discord role (`POST /guilds/{g}/roles`) with name and colour.
+2. Creating a team creates a Discord role (`POST /guilds/{g}/roles`) with name and colour, and a
+   voice channel named after the team in the quiz category. Quiz setting `team_voice_visibility`:
+   - `team_only` (default): only the team's role and QMs can see and join the channel;
+   - `everyone_sees`: all participants can see it, only the team's role and QMs can join.
 3. Adding or removing members calls `PUT/DELETE /guilds/{g}/members/{u}/roles/{r}`.
-4. Renaming a team or changing its colour in the app calls `PATCH /guilds/{g}/roles/{r}`. This works
-   while the bot's highest role is above the team roles; the UI warns when it is not.
-5. Team private channels: **open question** (§13).
-6. When the quiz is finished, the QM can delete the team roles (and the quiz category) with one action.
+4. Renaming a team or changing its colour in the app calls `PATCH /guilds/{g}/roles/{r}` and renames
+   the voice channel. This works while the bot's highest role is above the team roles; the UI warns
+   when it is not.
+5. Teams get no private text channel (a voice channel has its own text chat in Discord).
+6. When the quiz is finished, the QM can delete the team roles and the quiz category with all its
+   channels with one action.
 
 ### 7.4 Discord setup for a quiz
 Part of quiz setup, before the quiz starts ("Set up Discord" button, can be re-run):
-1. The bot creates a category named after the quiz and one text channel per round. Re-running
-   creates missing channels and renames changed ones.
+1. The bot creates a category named after the quiz, one text channel per round, one voice channel
+   per team (§7.3), and the QM's **custom channels**. Re-running creates missing channels and renames
+   changed ones.
+   - Custom channels (`quiz_channels`): name, text or voice, visible to `participants` (team roles) or
+     `everyone` in the server, and for text channels whether participants can post. They are for
+     organisation only (e.g. `#info`, `#costume-contest`) and play no part in rounds, the slideshow or
+     scoring. Custom channels are visible from the start; they are not hidden like round channels.
 2. All round channels are **hidden** from team roles until their round is released. The channels
    exist ahead of time so the QM can still run the quiz in Discord by hand if the website is down.
 3. Permissions per round channel: team roles can view after release. They can post only if the
@@ -208,14 +236,14 @@ Part of quiz setup, before the quiz starts ("Set up Discord" button, can be re-r
    For `discord` rounds the QM sees the live view from 7.5.3.
 2. For each team and question the QM enters `correct` points and optionally `funny` points, each with an
    optional comment that only QMs can see. Any value is allowed; values above the question's max are
-   highlighted, not blocked. `adjustment` awards cover everything else.
-3. The QM can edit or delete the generated `first` awards.
+   highlighted, not blocked. `adjustment` entries cover everything else.
+3. The QM can edit or delete the generated `first` entries.
 4. Marking usually happens while the next round is running.
 
 ### 7.7 Slideshow (present mode)
 - Route `/q/{quizId}/present`: full screen, keyboard navigation (←/→, F for fullscreen).
 - Slides are generated from the quiz: title, round intro, one slide per question (text, images, audio
-  player, video embed), scoreboard slides at the end (§8).
+  player, video embed), extra award slides (§7.9), scoreboard slides at the end (§8).
 - **Answer reveal:** each question slide has a **Reveal answer** button. It can be pressed at any time
   after the round has been released (typically round *x* is revealed after round *x+1* is done). If
   not every team has submitted round *x* yet (no answer sheet for `web` rounds; round not closed for
@@ -230,13 +258,38 @@ Outside the slideshow, the QM's quiz page has:
   teams, Discord ids or scores.
 - **Download as zip:** all quiz data (§11.1).
 
+### 7.9 Extra awards
+Turned on or off per quiz (`awards_enabled`, default on). When off, the award UI, slides and
+scoreboard columns are hidden.
+1. The QM creates award categories (e.g. "Best dressed", "Funniest team") at any time, separate from
+   rounds.
+2. The QM adds one or more entities to an award: teams and/or people (picked from the quiz's team
+   members). People can come from the same team or from different teams. A person who is not in a
+   team cannot be picked.
+3. The QM gives each entity any points (negative and decimals allowed). Each entity is one `extra`
+   score entry; a person's points go to their team (§5).
+4. Publishing follows the score settings (§8): in `per_round` mode each award has its own publish
+   button; in `end_only` mode awards appear at the final publish.
+5. **Slideshow:** with awards on, there is one slide per award, before the final scoreboard. The slide
+   shows the award title. One click reveals **all** winners at once: their avatars grow and spin into
+   place (CSS / Web Animations) with one "tada" fanfare.
+   - A person shows their server avatar if they have one, else their Discord avatar, else Discord's
+     default avatar. The avatar is fetched through the bot when the slideshow loads.
+   - A team shows a cluster of its members' avatars with the team name.
+   - Every avatar has a border in its team's role colour, so the audience sees which team gets the points.
+   - Points under each winner only if `award_points_on_slide` is on (default off). With
+     `score_timing = end_only` that option is unavailable and off.
+   - The fanfare is generated in the browser with the Web Audio API (or a CC0-licensed file), so no
+     licensed sound is shipped. Revealing sets `extra_awards.revealed_at`.
+
 ---
 ## 8. Scoring and score publishing
 
-- Team total = sum of all its awards. The scoreboard always shows a **per-round breakdown** and the split
-  into correct / funny / first / adjustment.
+- Team total = sum of all its score entries, including extra awards. The scoreboard always shows
+  a **per-round breakdown**, one column **per extra award** (with the people who earned person points),
+  and the split into correct / funny / first / adjustment / extra.
 - **First bonus** (`web` rounds only, set per round): when a round closes, the answer sheets are
-  ordered by `submitted_at` ascending. The team at rank *i* gets `first_bonus[i]` as a `first` award.
+  ordered by `submitted_at` ascending. The team at rank *i* gets `first_bonus[i]` as a `first` entry.
   The default `{1}` gives 1 point to the first team only; `{3,2,1}` covers three; `{}` turns it off.
   Ties on equal timestamps (microsecond precision) are broken by sheet id and logged. For `discord`
   rounds the QM gives any bonus by hand.
@@ -249,8 +302,8 @@ Outside the slideshow, the QM's quiz page has:
 | `per_round` | `own_only` | Their own scores for rounds the QM has published. |
 | `per_round` | `everyone` | All teams' scores for published rounds. |
 
-- In `per_round` mode the QM publishes a round's scores with a button (`scores_published_at`).
-  This is independent of answer reveals.
+- In `per_round` mode the QM publishes a round's scores, or an extra award's points, with a button
+  (`scores_published_at`). This is independent of answer reveals and of award slides.
 - **Final publish:** the QM presents the scoreboard at the end of the slideshow and publishes the
   final result (`final_published_at`). From then on, everyone in the quiz sees every team's points
   and per-round breakdown, whatever the settings.
@@ -271,18 +324,19 @@ a gateway connection (ADR-004).
 | Quiz category, round channels, visibility | `POST /guilds/{g}/channels`, `PATCH /channels/{c}`, `PUT /channels/{c}/permissions/{role}` |
 | Questions | `POST/PATCH/DELETE /channels/{c}/messages[/{m}]` |
 | `discord` round submissions | `GET /channels/{c}/messages` (*Message Content* privileged intent) |
+| Avatars for award slides | `GET /guilds/{g}/members/{u}` (`avatar` = server avatar, else `user.avatar`) |
 | Retention DMs | `POST /users/@me/channels` then `POST /channels/{dm}/messages` |
 | Slash commands (later) | HTTP interactions endpoint `POST /api/discord/interactions`, Ed25519-verified |
 
 Bot permissions: View Channels, Send Messages, Embed Links, Attach Files, Read Message History,
-Manage Roles, Manage Channels.
+Manage Roles, Manage Channels, Connect (to set voice channel permission overwrites).
 Privileged intents (developer portal): Server Members, Message Content. Both are free and need no
 verification below 100 servers.
 
 ### 9.2 Rate limits
 Every call goes through one client. On HTTP 429 it waits for `retry_after` and retries. It also reads
-the `X-RateLimit-*` headers per route bucket. Discord setup for a quiz (one category, ~8 channels,
-permission overwrites) and posting a round (10–20 messages) stay within the limits and inside a
+the `X-RateLimit-*` headers per route bucket. Discord setup for a quiz (one category, ~8 round channels, one voice channel per team,
+custom channels, permission overwrites) and posting a round (10–20 messages) stay within the limits and inside a
 serverless function's time limit. If that changes, split the work into several requests driven by
 the browser.
 
@@ -302,7 +356,8 @@ once a day by a Vercel Cron job that calls a route handler protected by `CRON_SE
 
 ### 11.1 Download as zip
 - Button on the QM's quiz page (not in the slideshow). The zip contains: quiz settings, rounds,
-  questions and answers (JSON + a readable HTML summary), question media, signups, teams, awards
+  questions and answers (JSON + a readable HTML summary), question media, signups, teams, custom
+  channels, extra awards, score entries
   including comments, answer sheets with their images, and the files and links of `discord` round
   posts, fetched from Discord at export time (only posts that still exist).
 - The zip is built **in the browser** (streaming, e.g. `fflate`), file by file, from signed Storage
@@ -312,7 +367,7 @@ once a day by a Vercel Cron job that calls a route handler protected by `CRON_SE
 
 ### 11.2 Retention
 - 30 days after `finished_at`, the purge deletes **answer sheets and answer images**. The quiz,
-  questions, question media, teams and awards stay, so the quiz can be duplicated and the scores
+  questions, question media, teams, extra awards and score entries stay, so the quiz can be duplicated and the scores
   remain. It happens on day 30 whether or not the quiz was exported.
 - Before that, the bot DMs every host in `quiz_hosts` on days 2, 10, 20 and 29 unless the quiz has been
   exported. If a DM fails (the user does not accept DMs), the QM's quiz page shows a banner instead.
@@ -335,5 +390,4 @@ once a day by a Vercel Cron job that calls a route handler protected by `CRON_SE
 ---
 ## 13. Open questions
 
-- Team private channels: should the bot create a private text channel per team? (Owner is checking
-  how it has been done before.)
+None at the moment.

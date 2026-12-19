@@ -17,7 +17,7 @@ Key architectural decisions for quizcord. Each ADR has:
 | ADR-006 | Multi-Guild Tenancy: Every Quiz Belongs to One Guild | Accepted | 2026-12-17 |
 | ADR-007 | App-Managed Team Roles in Discord | Accepted | 2026-12-17 |
 | ADR-008 | One Shared Answer Sheet per Team and Round; Last Save Wins | Accepted | 2026-12-17 |
-| ADR-009 | Scoring as an Append-Only Ledger of Typed Awards | Accepted | 2026-12-17 |
+| ADR-009 | Scoring as an Append-Only Ledger of Typed Score Entries | Accepted | 2026-12-17 |
 | ADR-010 | Two Supabase Projects: Staging and Production | Accepted | 2026-12-17 |
 | ADR-011 | CI/CD with GitHub Actions; Migrate Before Deploy | Accepted | 2026-12-17 |
 | ADR-012 | Test Strategy: Unit, Database (RLS), End-to-End | Accepted | 2026-12-17 |
@@ -26,6 +26,8 @@ Key architectural decisions for quizcord. Each ADR has:
 | ADR-015 | Discord Channels Created Up Front, Hidden Until Release | Accepted | 2026-12-19 |
 | ADR-016 | 30-Day Answer Retention, DM Warnings, Browser-Built Zip Export | Accepted | 2026-12-19 |
 | ADR-017 | English UI Through i18n; AGPL-3.0 Licence | Accepted | 2026-12-19 |
+| ADR-018 | Extra Awards in the Same Ledger; Person Points Count for Their Team | Accepted | 2026-12-19 |
+| ADR-019 | Bot-Managed Organisation Channels: Team Voice and Custom Channels | Accepted | 2026-12-19 |
 
 ---
 ## ADR-001: TypeScript Monorepo with pnpm Workspaces and Turborepo
@@ -181,14 +183,14 @@ and lets the user choose to overwrite or reload. No history is kept.
 - Alternatives: append-only submissions (history nobody asked for); a captain-only submit (rejected).
 
 ---
-## ADR-009: Scoring as an Append-Only Ledger of Typed Awards
+## ADR-009: Scoring as an Append-Only Ledger of Typed Score Entries
 - Status: Accepted
 - Date: 2026-12-17
 ### Context
 Points can be any number, also negative or above the max. Correct-answer points, funny points and
 first-bonus points must be told apart.
 ### Decision
-Scores are rows in `awards` with `kind ∈ {correct, funny, first, adjustment}` and `numeric` points.
+Scores are rows in `score_entries` with `kind ∈ {correct, funny, first, adjustment, extra}` and `numeric` points.
 Totals are sums. First-bonus rows are generated when a round closes and can be edited like any other row.
 ### Rationale
 - Pros: any rule the QM makes up fits; the scoreboard split is a simple `GROUP BY kind`; easy to unit-test.
@@ -328,3 +330,35 @@ The free tier has 1 GB of storage. Quizmasters want to keep their quiz data.
 ### Rationale
 - Adding a language later is translation work only, not a rewrite.
 - AGPL keeps hosted forks open. It deters some commercial reuse, which is acceptable for this project.
+
+---
+## ADR-018: Extra Awards in the Same Ledger; Person Points Count for Their Team
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+Quizzes have awards outside the rounds ("Best dressed", "Funniest team"). Winners can be teams or
+single people, mixed, across teams. Their points count toward team totals.
+### Decision
+`extra_awards` holds the categories. Each winner is a `score_entries` row of kind `extra` with
+`extra_award_id`, plus `user_id` for a person. A person's row stores the team they were in when the
+points were given.
+### Rationale
+- Pros: one ledger, one way to total and publish scores; the scoreboard groups by award without
+  special cases; storing the team keeps totals stable if someone changes team later.
+- Cons: a person moved to another team keeps their old points on the old team (deliberate; the QM
+  can add an adjustment).
+- Alternatives: a separate award-winners table summed into totals (two sources of points to keep in sync).
+
+---
+## ADR-019: Bot-Managed Organisation Channels: Team Voice and Custom Channels
+- Status: Accepted
+- Date: 2026-12-19
+### Context
+Running a quiz night also means info channels, a costume contest channel and somewhere for each team to talk.
+### Decision
+Discord setup for a quiz also creates one voice channel per team (`team_only` by default or
+`everyone_sees`) and the QM's custom text/voice channels in the quiz category. These channels are for
+organisation only and have no links to rounds, the slideshow or scoring.
+### Rationale
+- Pros: the whole Discord layout of a quiz comes from one setup click and goes away with one cleanup click.
+- Cons: more permission overwrites to get right; covered by the same Discord client tests as roles.
