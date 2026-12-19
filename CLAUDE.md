@@ -15,6 +15,10 @@ Work-only conventions do not apply here either: no `dev_` branch prefix rule, no
 Slack drafts, no work org repos. Use the `hiljor` identity (the repo's local git config sets the
 noreply address) and push only to `github.com/hiljor/*`.
 
+GitHub access: the global `gh` active account stays the work account. In this repo, run gh as
+`GH_TOKEN=$(gh auth token --user hiljor) gh ...`. `git push` already uses hiljor through the
+repo-local credential helper (HTTPS remote). Never run `gh auth switch`.
+
 ## Project conventions
 
 - Docs live in `docs/`: `SPECS.md` (what), `ADR.md` (why), `TASKS.md` (epics),
