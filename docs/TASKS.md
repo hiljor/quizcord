@@ -11,7 +11,7 @@ Each epic gets a design + plan in `plans/` when work on it starts, and a GitHub 
 | 0 | Foundation | – | pnpm + Turborepo skeleton, lint/typecheck/Vitest, i18n setup, CI on PRs, Supabase CLI local stack |
 | 1 | Hosting & deploy | 0 | Supabase staging + prod, Vercel project, Discord apps (test + prod) with privileged intents, deploy-on-main pipeline (ADR-011) |
 | 2 | Auth & guilds | 1 | Discord sign-in, profiles, "Add to Discord", guild settings, quizmaster check + cache, RLS helpers with pgTAP tests |
-| 3 | Quiz builder | 2 | Quizzes, rounds (submission mode, posting rights, first bonus, deadline), questions (text, multi-part, multiple choice; image/audio upload, video links), answers, duplicate quiz |
+| 3 | Quiz builder | 2 | Quizzes, rounds (submission mode, posting rights, first bonus), questions (text, multi-part, multiple choice; image/audio upload, video links), answers, duplicate quiz |
 | 4 | Signup | 2 | Signup form (text, long text, single/multi choice), membership check, teammate picker + free text, capacity + waitlist |
 | 5 | Teams & roles | 4 | Teams from signups, Discord role create/rename/recolour/assign, cleanup |
 | 6 | Discord quiz setup | 3, 5 | Category + hidden round channels, permission overwrites, `live`/`prepost` posting, release = visibility |
