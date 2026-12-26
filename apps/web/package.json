@@ -13,7 +13,7 @@
   "dependencies": {
     "@quizcord/core": "workspace:*",
     "next": "^16.5.3",
-    "next-intl": "^4.17.4",
+    "next-intl": "^4.17.5",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-markdown": "^10.1.0"
