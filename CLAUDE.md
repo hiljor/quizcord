@@ -28,3 +28,4 @@ and commits and tags are SSH-signed with the same key.
   Supabase, Discord REST bot).
 - No licensed media ships with the app: sounds, images and fonts must be CC0 / open-licensed or generated.
 - Ask the user when a change needs a design decision not covered by the docs.
+- Ask before adding a service, bot or other tooling (e.g. Dependabot), even when a global rule would add it automatically.
